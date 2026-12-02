@@ -17,10 +17,9 @@
   <text x="97" y="149" text-anchor="middle" font-size="13" font-weight="bold" fill="#1e2a3a">Semtech UDP</text>
   <text x="97" y="167" text-anchor="middle" font-size="11" fill="#4a5568">Pkt Forwarder</text>
 
-  <!-- Center: RAK BasicStation -->
+  <!-- Center: stationd -->
   <rect x="225" y="20" width="170" height="160" rx="6" fill="#e8eef8" stroke="#3a6bc5" stroke-width="2"/>
-  <text x="310" y="96" text-anchor="middle" font-size="15" font-weight="bold" fill="#1e2a3a">RAK</text>
-  <text x="310" y="115" text-anchor="middle" font-size="15" font-weight="bold" fill="#1e2a3a">BasicStation</text>
+  <text x="310" y="105" text-anchor="middle" font-size="15" font-weight="bold" fill="#1e2a3a">stationd</text>
 
   <!-- Right column: LNS -->
   <rect x="445" y="20" width="155" height="52" rx="4" fill="#f0f4fb" stroke="#5b8dd9" stroke-width="1.5"/>
@@ -32,19 +31,19 @@
   <text x="522" y="149" text-anchor="middle" font-size="13" font-weight="bold" fill="#1e2a3a">CUPS Server</text>
   <text x="522" y="167" text-anchor="middle" font-size="11" fill="#4a5568">Remote Config</text>
 
-  <!-- Wire: Concentratord → RAK BasicStation -->
+  <!-- Wire: Concentratord → stationd -->
   <line x1="175" y1="46" x2="223" y2="46" stroke="#5b8dd9" stroke-width="1.5" marker-end="url(#arr)"/>
   <text x="199" y="40" text-anchor="middle" font-size="10" font-style="italic" fill="#4a5568">ZMQ</text>
 
-  <!-- Wire: Semtech UDP → RAK BasicStation -->
+  <!-- Wire: Semtech UDP → stationd -->
   <line x1="175" y1="154" x2="223" y2="154" stroke="#5b8dd9" stroke-width="1.5" marker-end="url(#arr)"/>
   <text x="199" y="148" text-anchor="middle" font-size="10" font-style="italic" fill="#4a5568">UDP</text>
 
-  <!-- Wire: RAK BasicStation → LNS -->
+  <!-- Wire: stationd → LNS -->
   <line x1="397" y1="46" x2="443" y2="46" stroke="#5b8dd9" stroke-width="1.5" marker-end="url(#arr)"/>
   <text x="420" y="40" text-anchor="middle" font-size="10" font-style="italic" fill="#4a5568">WSS</text>
 
-  <!-- Wire: RAK BasicStation → CUPS -->
+  <!-- Wire: stationd → CUPS -->
   <line x1="397" y1="154" x2="443" y2="154" stroke="#5b8dd9" stroke-width="1.5" marker-end="url(#arr)"/>
   <text x="420" y="148" text-anchor="middle" font-size="10" font-style="italic" fill="#4a5568">HTTPS</text>
 </svg>

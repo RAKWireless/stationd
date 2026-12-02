@@ -1,0 +1,79 @@
+#!/bin/sh
+
+# Up to version 0.3.x this package was called rak-basicstation, and gateways that ran it
+# keep their settings in /etc/config/rak-basicstation. Two paths bring that file here:
+#
+#   - a sysupgrade with settings kept restores it next to this package's own default;
+#   - an opkg install of stationd while rak-basicstation is still installed (the two do
+#     not conflict on purpose: removing the old package first would delete that file).
+#
+# Move those settings into /etc/config/stationd before the service first starts, so the
+# gateway comes back with the same LNS, CUPS and backend configuration. Board scripts that
+# adjust stationd's config (such as 99_set_concentratord_slot_urls on ConnectOS) sort
+# after this one, so they see the migrated settings.
+#
+# Nothing the operator may have edited is overwritten: the move happens only while
+# /etc/config/stationd is identical to the packaged default. Old CUPS credentials are
+# removed only after they were copied. uci-defaults run again after every sysupgrade, and
+# once the old file is gone this does nothing. It can be removed once no gateway can
+# upgrade straight from an image or install that still has rak-basicstation.
+
+OLD_CONF=/etc/config/rak-basicstation
+NEW_CONF=/etc/config/stationd
+DEFAULT_CONF=/usr/share/stationd/stationd.config
+OLD_CREDS=/etc/rak-basicstation/credentials
+NEW_CREDS=/etc/stationd/credentials
+OLD_INIT=/etc/init.d/rak-basicstation
+
+log() {
+    logger -t stationd "$1" 2>/dev/null
+    echo "stationd: $1" >&2
+}
+
+is_packaged_default() {
+    [ ! -f "$NEW_CONF" ] && return 0
+    [ -f "$DEFAULT_CONF" ] || return 1
+    [ "$(md5sum < "$NEW_CONF")" = "$(md5sum < "$DEFAULT_CONF")" ]
+}
+
+[ -f "$OLD_CONF" ] || exit 0
+
+# Only one of the two may run: both would bind the same backend sockets. The old init
+# script is only present when the old package is still installed next to this one.
+if [ -x "$OLD_INIT" ]; then
+    "$OLD_INIT" stop
+    "$OLD_INIT" disable
+fi
+
+if ! is_packaged_default; then
+    log "$NEW_CONF has already been changed, so the settings in $OLD_CONF were not moved over it; merge them by hand if needed"
+    exit 0
+fi
+
+mv -f "$OLD_CONF" "$NEW_CONF"
+log "moved the settings from $OLD_CONF to $NEW_CONF"
+
+uci -q get stationd.cups >/dev/null || exit 0
+
+creds="$(uci -q get stationd.cups.credentials_dir)"
+if [ -n "$creds" ] && [ "$creds" != "$OLD_CREDS" ]; then
+    # Explicitly set to something else: the operator chose it, leave it alone.
+    exit 0
+fi
+
+if [ ! -d "$OLD_CREDS" ]; then
+    uci set stationd.cups.credentials_dir="$NEW_CREDS"
+elif mkdir -p "$NEW_CREDS" && cp -a "$OLD_CREDS/." "$NEW_CREDS/"; then
+    uci set stationd.cups.credentials_dir="$NEW_CREDS"
+    rm -rf "$OLD_CREDS"
+    rmdir /etc/rak-basicstation 2>/dev/null
+    log "moved the CUPS credentials from $OLD_CREDS to $NEW_CREDS"
+else
+    # Point at the old directory explicitly: an unset option would fall back to the new
+    # default, where the credentials are not.
+    uci set stationd.cups.credentials_dir="$OLD_CREDS"
+    log "could not copy the CUPS credentials to $NEW_CREDS; stationd keeps using $OLD_CREDS"
+fi
+uci commit stationd
+
+exit 0

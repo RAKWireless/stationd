@@ -19,11 +19,11 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-musl
-            artifact: rak-basicstation-amd64
+            artifact: stationd-amd64
           - target: aarch64-unknown-linux-musl
-            artifact: rak-basicstation-arm64
+            artifact: stationd-arm64
           - target: armv7-unknown-linux-musleabihf
-            artifact: rak-basicstation-armv7
+            artifact: stationd-armv7
 
     steps:
       - name: Checkout
@@ -59,7 +59,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
-          path: target/${{ matrix.target }}/release/rak-basicstation
+          path: target/${{ matrix.target }}/release/stationd
           retention-days: 1
 
   release:
@@ -115,7 +115,7 @@ jobs:
       - name: Download binaries
         uses: actions/download-artifact@v4
         with:
-          pattern: rak-basicstation-*
+          pattern: stationd-*
           path: dist
           merge-multiple: false
 
@@ -124,7 +124,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ${{ secrets.DOCKERHUB_USERNAME }}/rak-basicstation
+          images: rakwireless/stationd
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}

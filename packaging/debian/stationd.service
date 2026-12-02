@@ -1,0 +1,13 @@
+[Unit]
+Description=stationd LoRa Basics Station daemon
+Documentation=https://github.com/RAKWireless/stationd
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/stationd -c /etc/stationd/stationd.toml
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

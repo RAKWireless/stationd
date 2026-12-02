@@ -11,18 +11,30 @@ PACKAGE_DIR=$(mktemp -d)
 # Create directory structure
 mkdir -p "${PACKAGE_DIR}/CONTROL"
 mkdir -p "${PACKAGE_DIR}/usr/bin"
+mkdir -p "${PACKAGE_DIR}/usr/share/${PACKAGE_NAME}"
 mkdir -p "${PACKAGE_DIR}/etc/${PACKAGE_NAME}"
 mkdir -p "${PACKAGE_DIR}/etc/init.d"
 
 # Binary
-cp ../../../../target/mipsel-unknown-linux-musl/release/rak-basicstation "${PACKAGE_DIR}/usr/bin/"
+cp ../../../../target/mipsel-unknown-linux-musl/release/stationd "${PACKAGE_DIR}/usr/bin/"
 
 # Config
-cp files/rak-basicstation.toml "${PACKAGE_DIR}/etc/${PACKAGE_NAME}/"
+cp files/stationd.toml "${PACKAGE_DIR}/etc/${PACKAGE_NAME}/"
+
+# Pristine copy of the default config. The postinst compares the live config against it,
+# so it only migrates old settings into a config nobody has edited yet.
+cp files/stationd.toml "${PACKAGE_DIR}/usr/share/${PACKAGE_NAME}/"
 
 # Init script
-cp files/rak-basicstation.init "${PACKAGE_DIR}/etc/init.d/rak-basicstation"
-chmod +x "${PACKAGE_DIR}/etc/init.d/rak-basicstation"
+cp files/stationd.init "${PACKAGE_DIR}/etc/init.d/stationd"
+chmod +x "${PACKAGE_DIR}/etc/init.d/stationd"
+
+# Maintainer script
+cp files/postinst "${PACKAGE_DIR}/CONTROL/postinst"
+chmod +x "${PACKAGE_DIR}/CONTROL/postinst"
+
+# Without this, every opkg upgrade would overwrite the operator's settings.
+echo "/etc/${PACKAGE_NAME}/${PACKAGE_NAME}.toml" > "${PACKAGE_DIR}/CONTROL/conffiles"
 
 # Control file
 cat > "${PACKAGE_DIR}/CONTROL/control" << EOF

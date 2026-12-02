@@ -1,6 +1,10 @@
-# RAK BasicStation Forwarder
+# stationd
 
-A LoRaWAN packet forwarder that implements the [LoRa Basics Station](https://doc.sm.tc/station/) protocol. It supports two backends for receiving uplink frames and sending downlinks:
+A LoRa Basics™ Station daemon for existing radio stacks: ChirpStack Concentratord or the Semtech UDP packet forwarder.
+
+> stationd was called **rak-basicstation** up to version 0.3.x. See [Upgrading from rak-basicstation](#upgrading-from-rak-basicstation).
+
+stationd is a LoRaWAN packet forwarder that implements the [LoRa Basics Station](https://doc.sm.tc/station/) protocol. It supports two backends for receiving uplink frames and sending downlinks:
 
 - **ChirpStack Concentratord** (ZMQ IPC) - communicates with concentratord for SX130x hardware access.
 - **Semtech UDP Packet Forwarder** - acts as a UDP server for any standard Semtech UDP packet forwarder (`lora_pkt_fwd` or compatible).
@@ -42,6 +46,61 @@ This is a Rust implementation of the [LoRa Basics Station](https://github.com/lo
   - [ChirpStack Concentratord](https://github.com/chirpstack/chirpstack-concentratord) running and configured for your gateway hardware
   - A Semtech UDP Packet Forwarder (`lora_pkt_fwd` or compatible) sending to the configured UDP bind address
 - A LoRaWAN Network Server with BasicStation/LNS protocol support
+
+## Upgrading from rak-basicstation
+
+Version 0.4.0 renamed the project, its binary, packages, services and paths from `rak-basicstation` to `stationd`. The packages carry existing settings over on their own. Docker users change two mounts.
+
+| Item | Before | After |
+|---|---|---|
+| Binary | `/usr/bin/rak-basicstation` | `/usr/bin/stationd` |
+| Config file (Debian, Docker, RAK mipsel IPK) | `/etc/rak-basicstation/rak-basicstation.toml` | `/etc/stationd/stationd.toml` |
+| Default CUPS credentials directory | `/var/lib/rak-basicstation/credentials` | `/var/lib/stationd/credentials` |
+| systemd unit | `rak-basicstation.service` | `stationd.service` |
+| OpenWrt packages | `rak-basicstation`, `luci-app-rak-basicstation` | `stationd`, `luci-app-stationd` |
+| UCI config | `/etc/config/rak-basicstation` | `/etc/config/stationd` (same sections and options) |
+| OpenWrt CUPS credentials | `/etc/rak-basicstation/credentials` | `/etc/stationd/credentials` |
+| Docker image | `rak-basicstation` | `rakwireless/stationd` |
+| Syslog tag, version reported to LNS and CUPS | `rak-basicstation v0.3.x (…)` | `stationd v0.4.0 (…)` |
+
+All three package formats follow two rules when they find an old installation:
+
+- **Settings** are carried over only into a config that is still the packaged default. If you already edited the new config, it is kept, the old file stays where it is, and a notice is logged so you can merge by hand.
+- **CUPS credentials** in the old default directory are copied to the new one. The old directory is removed only after the copy succeeded. If it fails, the config keeps pointing at the old directory and a warning is logged. A custom `credentials_dir` is never changed.
+
+**Debian / Ubuntu.** Install the new package with apt, which removes the old one:
+
+```sh
+sudo apt install ./stationd_0.4.0-1_amd64.deb
+```
+
+The old `/etc/rak-basicstation/rak-basicstation.toml` is copied into `/etc/stationd/stationd.toml` on this first install. Once you have checked the new service (`systemctl status stationd`), remove what is left of the old package with `sudo apt purge rak-basicstation`.
+
+**OpenWrt / ConnectOS.**
+
+- A **sysupgrade** that keeps settings carries them over on its own. On the first boot, `/etc/uci-defaults/90_stationd_migrate` moves `/etc/config/rak-basicstation` to `/etc/config/stationd` before the service starts.
+- With **opkg**, install the new packages next to the old ones, then remove the old ones:
+
+  ```sh
+  opkg install stationd luci-app-stationd
+  opkg remove luci-app-rak-basicstation rak-basicstation
+  ```
+
+  The packages are meant to be installed side by side for this step, which is why `stationd` doesn't conflict with `rak-basicstation`. Installing it moves the settings over, then stops and disables the old service. Remove the old packages afterwards, not before: removing `rak-basicstation` first would delete its settings.
+
+**RAK mipsel IPK.** Same approach: `opkg install` the new `.ipk`, then `opkg remove rak-basicstation`. Installing it copies the old TOML, renames the original to `rak-basicstation.toml.migrated`, stops and disables the old service, and enables `stationd` if the old service was enabled.
+
+**Docker.** Use the `rakwireless/stationd` image, and change the mount targets in your compose file. Keep the same named volume, so the credentials stored in it follow:
+
+```yaml
+    volumes:
+      - ./certs:/etc/stationd/certs:ro                    # was /etc/rak-basicstation/certs
+      - cups-credentials:/var/lib/stationd/credentials    # was /var/lib/rak-basicstation/credentials
+```
+
+If you mount your own config file, mount it at `/etc/stationd/stationd.toml`.
+
+**CUPS update rules and log filters.** stationd reports itself as `stationd v<version> (<backend> backend)` in the CUPS `package` field and the LNS `firmware` field. Its syslog tag is `stationd`. Update any CUPS release rule that matches `rak-basicstation v*`, and any log filter such as `logread -e rak-basicstation`.
 
 ## Building
 
@@ -109,13 +168,13 @@ cargo clippy --no-deps
 Configuration is via TOML file. Generate a template:
 
 ```sh
-rak-basicstation configfile
+stationd configfile
 ```
 
 Pass one or more config files at startup:
 
 ```sh
-rak-basicstation -c /etc/rak-basicstation/rak-basicstation.toml
+stationd -c /etc/stationd/stationd.toml
 ```
 
 ### Example Configuration (Concentratord backend)
@@ -200,7 +259,7 @@ Example utilities for testing without real hardware are in `examples/`. See [`ex
 
 ## Docker
 
-A `docker-compose.yml` is provided for running rak-basicstation alongside ChirpStack Concentratord. Configuration is done via environment variables, which are substituted into the TOML config template at startup using `${VAR_NAME}` syntax. All variables have sensible defaults set by the entrypoint script, so only the ones you need to change must be specified.
+A `docker-compose.yml` is provided for running stationd alongside ChirpStack Concentratord. Configuration is done via environment variables, which are substituted into the TOML config template at startup using `${VAR_NAME}` syntax. All variables have sensible defaults set by the entrypoint script, so only the ones you need to change must be specified.
 
 ### Environment Variables
 
@@ -220,7 +279,7 @@ A `docker-compose.yml` is provided for running rak-basicstation alongside ChirpS
 
 ### TLS Certificates
 
-Mount your TLS certificates and keys to `/etc/rak-basicstation/certs/` (read-only):
+Mount your TLS certificates and keys to `/etc/stationd/certs/` (read-only):
 
 | File | Purpose |
 |---|---|
@@ -250,7 +309,7 @@ multi-arch manifest covering `linux/amd64`, `linux/arm64`, and `linux/arm/v7` on
    - `x86_64-unknown-linux-musl` → `linux/amd64`
    - `aarch64-unknown-linux-musl` → `linux/arm64`
    - `armv7-unknown-linux-musleabihf` → `linux/arm/v7`
-2. Binaries are downloaded into artifact subdirectories under `dist/` (`dist/rak-basicstation-amd64/rak-basicstation`, etc.). `Dockerfile.release` references them as `dist/rak-basicstation-${TARGETARCH}${TARGETVARIANT}/rak-basicstation`, which resolves to the correct per-arch binary at build time.
+2. Binaries are downloaded into artifact subdirectories under `dist/` (`dist/stationd-amd64/stationd`, etc.). `Dockerfile.release` references them as `dist/stationd-${TARGETARCH}${TARGETVARIANT}/stationd`, which resolves to the correct per-arch binary at build time.
 3. `docker buildx` assembles the multi-arch manifest using `Dockerfile.release`, which simply copies the right binary — no compilation happens inside Docker.
 
 Because the musl binaries are fully statically linked (ZMQ is bundled by `zmq-sys`), the
@@ -260,7 +319,7 @@ runtime image only requires `ca-certificates` and has no `libzmq` dependency.
 
 | Secret | Description |
 |---|---|
-| `DOCKERHUB_USERNAME` | Docker Hub account username |
+| `DOCKERHUB_USERNAME` | Docker Hub account username, with push rights to `rakwireless/stationd` |
 | `DOCKERHUB_TOKEN` | Docker Hub [access token](https://docs.docker.com/security/for-developers/access-tokens/) (not your password) |
 
 **To trigger a release:**
@@ -282,15 +341,15 @@ make dev-dependencies
 make build-x86_64-unknown-linux-musl
 make build-aarch64-unknown-linux-musl
 make build-armv7-unknown-linux-musleabihf
-mkdir -p dist/rak-basicstation-amd64 dist/rak-basicstation-arm64 dist/rak-basicstation-armv7
-cp target/x86_64-unknown-linux-musl/release/rak-basicstation  dist/rak-basicstation-amd64/rak-basicstation
-cp target/aarch64-unknown-linux-musl/release/rak-basicstation  dist/rak-basicstation-arm64/rak-basicstation
-cp target/armv7-unknown-linux-musleabihf/release/rak-basicstation dist/rak-basicstation-armv7/rak-basicstation
+mkdir -p dist/stationd-amd64 dist/stationd-arm64 dist/stationd-armv7
+cp target/x86_64-unknown-linux-musl/release/stationd  dist/stationd-amd64/stationd
+cp target/aarch64-unknown-linux-musl/release/stationd  dist/stationd-arm64/stationd
+cp target/armv7-unknown-linux-musleabihf/release/stationd dist/stationd-armv7/stationd
 
 # Build and push the multi-arch image
 docker buildx build -f Dockerfile.release \
   --platform linux/amd64,linux/arm64,linux/arm/v7 \
-  --push -t yourname/rak-basicstation:latest .
+  --push -t rakwireless/stationd:latest .
 ```
 
 ## Project Structure
@@ -329,23 +388,25 @@ examples/
 └── load_test.rs            # End-to-end load test (fake backend + fake LNS)
 packaging/
 ├── debian/
-│   ├── rak-basicstation.toml    # Default config installed by .deb
-│   └── rak-basicstation.service # systemd unit
+│   ├── stationd.toml           # Default config installed by .deb
+│   ├── stationd.service        # systemd unit
+│   └── postinst                # Carries a rak-basicstation setup over on first install
 ├── docker/
-│   ├── rak-basicstation.toml    # Config template for Docker image
+│   ├── stationd.toml           # Config template for Docker image
 │   └── docker-entrypoint.sh    # Entrypoint (env-var substitution)
-└── vendor/rak/mipsel_24kc/      # RAK OpenWrt IPK packaging
+└── vendor/rak/mipsel_24kc/     # RAK OpenWrt IPK packaging (package.sh, files/)
 openwrt/
-├── rak-basicstation/           # OpenWrt package (binary + init + UCI config)
+├── stationd/                   # OpenWrt package (binary + init + UCI config)
 │   ├── Makefile
 │   └── files/
-│       ├── rak-basicstation.init    # procd init script
-│       ├── rak-basicstation.sh      # UCI → TOML config generator
-│       └── rak-basicstation.config  # Default UCI config
-└── luci-app-rak-basicstation/  # LuCI web UI package
+│       ├── stationd.init           # procd init script
+│       ├── stationd.sh             # UCI → TOML config generator
+│       ├── stationd.config         # Default UCI config
+│       └── stationd.uci-defaults   # Moves a rak-basicstation UCI config over
+└── luci-app-stationd/          # LuCI web UI package
     ├── Makefile
-    ├── htdocs/luci-static/resources/view/rak/rak-basicstation.js
-    └── root/usr/share/luci/menu.d/luci-app-rak-basicstation.json
+    ├── htdocs/luci-static/resources/view/rak/stationd.js
+    └── root/usr/share/luci/menu.d/luci-app-stationd.json
 ```
 
 ## OpenWrt Package
@@ -354,27 +415,27 @@ Two OpenWrt packages are provided in the `openwrt/` directory for integration in
 
 | Package | Description |
 |---|---|
-| `rak-basicstation` | Binary, procd init script, UCI→TOML config generator shell library, and default UCI config |
-| `luci-app-rak-basicstation` | LuCI web UI with tabbed forms for Backend, LNS, and CUPS settings |
+| `stationd` | Binary, procd init script, UCI→TOML config generator shell library, and default UCI config |
+| `luci-app-stationd` | LuCI web UI with tabbed forms for Backend, LNS, and CUPS settings |
 
 To add these packages to an OpenWrt build:
 
 ```sh
 # Add openwrt/ sub-directories as a local feed in feeds.conf, then:
-./scripts/feeds update -a && ./scripts/feeds install rak-basicstation luci-app-rak-basicstation
-make package/rak-basicstation/compile
-make package/luci-app-rak-basicstation/compile
+./scripts/feeds update -a && ./scripts/feeds install stationd luci-app-stationd
+make package/stationd/compile
+make package/luci-app-stationd/compile
 ```
 
 **Configuration on the device:**
 
-UCI configuration is stored in `/etc/config/rak-basicstation`. On each service start or reload the init script calls `rak-basicstation.sh`, which:
+UCI configuration is stored in `/etc/config/stationd`. On each service start or reload the init script calls `stationd.sh`, which:
 
-1. Writes any certificate/key PEM content from UCI options to files under `/var/etc/rak-basicstation/`.
-2. Generates a TOML config at `/var/etc/rak-basicstation/rak-basicstation.toml`.
+1. Writes any certificate/key PEM content from UCI options to files under `/var/etc/stationd/`.
+2. Generates a TOML config at `/var/etc/stationd/stationd.toml`.
 3. Passes that TOML file to the binary via `-c`.
 
-The LuCI app (`luci-app-rak-basicstation`) provides a web UI under **RAK → BasicStation Forwarder** with tabs for Backend (concentratord slot, context caching), LNS (server URI, certificates), and CUPS settings.
+The LuCI app (`luci-app-stationd`) provides a web UI under **RAK → Basics Station** with tabs for Backend (concentratord slot, context caching), LNS (server URI, certificates), and CUPS settings.
 
 ## Security Considerations
 
@@ -389,7 +450,7 @@ The LuCI app (`luci-app-rak-basicstation`) provides a web UI under **RAK → Bas
 ### 1. ChirpStack BasicStation Gateway
 
 The standard deployment for ChirpStack-based gateways. Concentratord handles the SX130x
-radio hardware and exposes uplinks/commands over ZMQ. rak-basicstation subscribes to
+radio hardware and exposes uplinks/commands over ZMQ. stationd subscribes to
 uplinks, converts them to BasicStation JSON, and forwards them to the LNS over WebSocket.
 Downlinks travel the reverse path.
 
@@ -398,7 +459,7 @@ Downlinks travel the reverse path.
 ### 2. Legacy-to-BasicStation Bridge
 
 Converts a legacy Semtech UDP packet forwarder into a BasicStation-compatible gateway.
-rak-basicstation acts as a UDP server on port 1700, receiving PUSH_DATA/PULL_DATA from
+stationd acts as a UDP server on port 1700, receiving PUSH_DATA/PULL_DATA from
 the existing packet forwarder and translating them to the BasicStation WebSocket protocol.
 This allows migrating to a BasicStation-based LNS without replacing the gateway firmware.
 
@@ -408,7 +469,7 @@ This allows migrating to a BasicStation-based LNS without replacing the gateway 
 
 Uses [ChirpStack Gateway Mesh Multiplexer](https://github.com/chirpstack/chirpstack-multiplexer)
 to fan out uplinks from a single packet forwarder to multiple destinations. Each destination
-can be a different LNS using the Semtech UDP protocol, while rak-basicstation serves as one
+can be a different LNS using the Semtech UDP protocol, while stationd serves as one
 of the targets to reach a BasicStation-only LNS. This is useful for forwarding traffic to
 multiple network servers simultaneously (e.g., a private ChirpStack instance and TTN).
 
@@ -419,7 +480,7 @@ multiple network servers simultaneously (e.g., a private ChirpStack instance and
 In a [ChirpStack Gateway Mesh](https://github.com/chirpstack/chirpstack-gateway-mesh)
 deployment, remote gateways relay uplinks to a border gateway via LoRa concentrator-to-concentrator
 communication. The border gateway runs Gateway Mesh between Concentratord and
-rak-basicstation, which forwards the aggregated traffic to the LNS. Requires
+stationd, which forwards the aggregated traffic to the LNS. Requires
 `context_caching = true` so that the full `rx_info.context` blob (carrying mesh relay
 metadata) is preserved through the uplink/downlink round-trip.
 

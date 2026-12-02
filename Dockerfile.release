@@ -1,19 +1,19 @@
 # Multi-arch runtime image.
 #
 # Expects pre-built static musl binaries staged under dist/:
-#   dist/rak-basicstation-amd64   (x86_64-unknown-linux-musl)
-#   dist/rak-basicstation-arm64   (aarch64-unknown-linux-musl)
-#   dist/rak-basicstation-armv7   (armv7-unknown-linux-musleabihf)
+#   dist/stationd-amd64   (x86_64-unknown-linux-musl)
+#   dist/stationd-arm64   (aarch64-unknown-linux-musl)
+#   dist/stationd-armv7   (armv7-unknown-linux-musleabihf)
 #
 # Built with:
 #   docker buildx build -f Dockerfile.release \
 #     --platform linux/amd64,linux/arm64,linux/arm/v7 \
-#     --push -t yourname/rak-basicstation:latest .
+#     --push -t rakwireless/stationd:latest .
 #
 # Docker buildx sets TARGETARCH and TARGETVARIANT automatically:
-#   linux/amd64  → amd64  + ""  → dist/rak-basicstation-amd64
-#   linux/arm64  → arm64  + ""  → dist/rak-basicstation-arm64
-#   linux/arm/v7 → arm    + v7  → dist/rak-basicstation-armv7
+#   linux/amd64  → amd64  + ""  → dist/stationd-amd64
+#   linux/arm64  → arm64  + ""  → dist/stationd-arm64
+#   linux/arm/v7 → arm    + v7  → dist/stationd-armv7
 
 FROM debian:bookworm-slim
 
@@ -24,15 +24,15 @@ RUN apt-get update && apt-get install -y \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-RUN mkdir -p /etc/rak-basicstation /var/lib/rak-basicstation/credentials
+RUN mkdir -p /etc/stationd /var/lib/stationd/credentials
 
-COPY dist/rak-basicstation-${TARGETARCH}${TARGETVARIANT}/rak-basicstation /usr/bin/rak-basicstation
-COPY packaging/docker/rak-basicstation.toml /etc/rak-basicstation/rak-basicstation.toml
+COPY dist/stationd-${TARGETARCH}${TARGETVARIANT}/stationd /usr/bin/stationd
+COPY packaging/docker/stationd.toml /etc/stationd/stationd.toml
 COPY packaging/docker/docker-entrypoint.sh /usr/bin/docker-entrypoint.sh
 
-RUN chmod +x /usr/bin/rak-basicstation /usr/bin/docker-entrypoint.sh
+RUN chmod +x /usr/bin/stationd /usr/bin/docker-entrypoint.sh
 
 EXPOSE 1700/udp
 
 ENTRYPOINT ["docker-entrypoint.sh"]
-CMD ["rak-basicstation", "-c", "/etc/rak-basicstation/rak-basicstation.toml"]
+CMD ["stationd", "-c", "/etc/stationd/stationd.toml"]

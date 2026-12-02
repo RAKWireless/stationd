@@ -1,6 +1,6 @@
 # Developer Guide
 
-This document is aimed at developers who want to understand, maintain, or extend `rak-basicstation`. It covers the solution architecture, key design patterns, and a file-by-file walkthrough of the codebase.
+This document is aimed at developers who want to understand, maintain, or extend `stationd`. It covers the solution architecture, key design patterns, and a file-by-file walkthrough of the codebase.
 
 ---
 
@@ -45,7 +45,7 @@ This document is aimed at developers who want to understand, maintain, or extend
 
 ## Overview
 
-`rak-basicstation` is a LoRaWAN packet forwarder written in Rust. It bridges gateway hardware to a LoRaWAN Network Server (LNS) using the [LoRa Basics Station](https://doc.sm.tc/station/) protocol over WebSocket, while optionally receiving remote configuration updates from a CUPS (Configuration and Update Server) over HTTPS.
+`stationd` is a LoRaWAN packet forwarder written in Rust. It bridges gateway hardware to a LoRaWAN Network Server (LNS) using the [LoRa Basics Station](https://doc.sm.tc/station/) protocol over WebSocket, while optionally receiving remote configuration updates from a CUPS (Configuration and Update Server) over HTTPS.
 
 The service supports two hardware backends:
 
@@ -485,7 +485,7 @@ Commands handled:
 - `SetGatewayConfiguration` → logs the channel plan, responds with success.
 - `SendDownlinkFrame` → logs the downlink, responds with a success `DownlinkTxAck`.
 
-Run it alongside `rak-basicstation` for end-to-end testing:
+Run it alongside `stationd` for end-to-end testing:
 ```sh
 cargo run --example fake_concentratord -- -c examples/fake_concentratord.toml
 ```
@@ -498,7 +498,7 @@ uplink frames, receives them on the fake LNS side, and reports throughput and
 round-trip latency statistics.
 
 Key design points:
-- The fake LNS listens on a local port; `rak-basicstation` connects to it as if it
+- The fake LNS listens on a local port; `stationd` connects to it as if it
   were a real network server.
 - Each uplink is tagged with a sequence number so the receiver can detect drops or
   reordering.
@@ -616,7 +616,7 @@ Current test coverage by file:
 | `backend/semtech_udp/structs.rs` | 15 cases: LoRa/FSK packet parsing, GPS time, fine timestamp, downlink timing modes |
 | `cups/client.rs` | Binary response parsing: empty response, response with URIs |
 
-**Integration testing** uses `examples/fake_concentratord.rs` as a hardware mock. Point a running `rak-basicstation` instance at it to test the full uplink/downlink flow without physical hardware.
+**Integration testing** uses `examples/fake_concentratord.rs` as a hardware mock. Point a running `stationd` instance at it to test the full uplink/downlink flow without physical hardware.
 
 ---
 

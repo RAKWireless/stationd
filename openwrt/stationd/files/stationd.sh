@@ -1,7 +1,7 @@
 . /lib/functions.sh
 
-CONF_DIR=/var/etc/rak-basicstation
-CONF_FILE=$CONF_DIR/rak-basicstation.toml
+CONF_DIR=/var/etc/stationd
+CONF_FILE=$CONF_DIR/stationd.toml
 
 # Escape a value for safe TOML string interpolation.
 # Replaces \ with \\, " with \", and strips newlines/carriage returns.
@@ -155,7 +155,7 @@ _conf_cups() {
     config_get      server          cups server          ""
     config_get      oksync_interval cups oksync_interval "24h"
     config_get      resync_interval cups resync_interval "60s"
-    config_get      credentials_dir cups credentials_dir "/etc/rak-basicstation/credentials"
+    config_get      credentials_dir cups credentials_dir "/etc/stationd/credentials"
     [ "$enabled" = "1" ] && enabled=true || enabled=false
 
     cat >> "$CONF_FILE" <<-EOF

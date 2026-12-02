@@ -1,5 +1,5 @@
-# rak-basicstation configuration.
-# Full reference: run `rak-basicstation configfile`
+# stationd configuration.
+# Full reference: run `stationd configfile`
 
 [logging]
   level="info"
@@ -43,5 +43,5 @@
   ca_cert=""
   tls_cert=""
   tls_key=""
-  credentials_dir="/var/lib/rak-basicstation/credentials"
+  credentials_dir="/var/lib/stationd/credentials"
   sig_keys=[]

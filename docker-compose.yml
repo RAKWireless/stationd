@@ -1,9 +1,9 @@
 services:
   
-  rak-basicstation:
+  stationd:
 
-    container_name: rak-basicstation
-    image: rakwireless/basicstation
+    container_name: stationd
+    image: rakwireless/stationd
     build:
       context: .
       dockerfile: Dockerfile
@@ -52,10 +52,10 @@ services:
       - /tmp:/tmp
       
       # Path to the TLS certificates and keys (tc.trust, tc.cert and tc.key for LNS; cups.trust, cups.cert and cups.key for CUPS)
-      - ./certs:/etc/rak-basicstation/certs:ro
+      - ./certs:/etc/stationd/certs:ro
       
       # CUPS credentials persistence
-      - cups-credentials:/var/lib/rak-basicstation/credentials
+      - cups-credentials:/var/lib/stationd/credentials
     
     ports:
       - "1700:1700/udp"

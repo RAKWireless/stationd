@@ -22,13 +22,13 @@ RUN apt-get update && apt-get install -y \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-RUN mkdir -p /etc/rak-basicstation /var/lib/rak-basicstation/credentials
+RUN mkdir -p /etc/stationd /var/lib/stationd/credentials
 
-COPY --from=builder /build/target/release/rak-basicstation /usr/bin/rak-basicstation
-COPY packaging/docker/rak-basicstation.toml /etc/rak-basicstation/rak-basicstation.toml
+COPY --from=builder /build/target/release/stationd /usr/bin/stationd
+COPY packaging/docker/stationd.toml /etc/stationd/stationd.toml
 COPY packaging/docker/docker-entrypoint.sh /usr/bin/docker-entrypoint.sh
 
 EXPOSE 1700/udp
 
 ENTRYPOINT ["docker-entrypoint.sh"]
-CMD ["rak-basicstation", "-c", "/etc/rak-basicstation/rak-basicstation.toml"]
+CMD ["stationd", "-c", "/etc/stationd/stationd.toml"]

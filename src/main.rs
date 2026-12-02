@@ -7,7 +7,7 @@ use log::info;
 use signal_hook::{consts::SIGINT, consts::SIGTERM, iterator::Signals};
 use tokio::time::sleep;
 
-use rak_basicstation::{backend, cmd, config, cups, lns, logging, metadata};
+use stationd::{backend, cmd, config, cups, lns, logging, metadata};
 
 #[derive(Parser)]
 #[command(author, version, about, long_about = None)]

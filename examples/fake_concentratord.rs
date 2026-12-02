@@ -5,7 +5,7 @@
 //!
 //! Usage:
 //!   1. Edit examples/fake_concentratord.toml with your gateway_id and URLs.
-//!   2. Update rak-basicstation.toml to match the URLs:
+//!   2. Update stationd.toml to match the URLs:
 //!        event_url   = "ipc:///tmp/test_concentratord_event"
 //!        command_url = "ipc:///tmp/test_concentratord_command"
 //!   3. Run this example:

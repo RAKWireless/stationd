@@ -1,12 +1,12 @@
-# Product Requirements Document — RAK BasicStation Forwarder
+# Product Requirements Document — stationd
 
-**Version**: 0.3.1
-**Date**: 2026-02-26
+**Version**: 0.4.0
+**Date**: 2026-12-01
 **Status**: Active Development
 
 ## 1. Overview
 
-RAK BasicStation Forwarder is a Rust implementation of the [LoRa Basics Station](https://doc.sm.tc/station/) protocol. It acts as a packet forwarder that bridges LoRaWAN gateway hardware to network servers over WebSocket (LNS) and HTTPS (CUPS), replacing or supplementing the original C-based BasicStation implementation with a modern, safe, and portable codebase.
+stationd (called rak-basicstation up to 0.3.x) is a Rust implementation of the [LoRa Basics Station](https://doc.sm.tc/station/) protocol. It acts as a packet forwarder that bridges LoRaWAN gateway hardware to network servers over WebSocket (LNS) and HTTPS (CUPS), replacing or supplementing the original C-based BasicStation implementation with a modern, safe, and portable codebase.
 
 ### 1.1 Problem Statement
 
@@ -52,7 +52,7 @@ A single statically-linkable Rust binary (~3,000 lines) that implements BasicSta
 
 ```text
 ┌──────────────────────────────────────────────────────────┐
-│                     rak-basicstation                     │
+│                         stationd                         │
 │                                                          │
 │  ┌──────────────┐  ┌──────────────┐  ┌─────┐  ┌───────┐ │
 │  │Concentratord │  │  Semtech UDP │  │ LNS │  │ CUPS  │ │
@@ -81,7 +81,7 @@ A single statically-linkable Rust binary (~3,000 lines) that implements BasicSta
 | `cups/` | CUPS update loop, HTTPS client, credential persistence and CRC tracking. |
 | `metadata.rs` | Static and command-sourced gateway metadata attached to uplinks. |
 | `logging.rs` | stdout and syslog logger initialization. |
-| `cmd/configfile.rs` | Config template generator (`rak-basicstation configfile`). |
+| `cmd/configfile.rs` | Config template generator (`stationd configfile`). |
 
 ### 4.2 Concurrency Model
 
@@ -173,11 +173,12 @@ Global state uses `LazyLock<RwLock<T>>` for read-heavy data (router config, gate
 
 | ID | Requirement | Status |
 |---|---|---|
-| OW-01 | Provide an OpenWrt package (`rak-basicstation`) that installs the binary, a procd init script, and a default UCI config to `/etc/config/rak-basicstation`. | Done |
-| OW-02 | Translate the flat UCI config to a TOML file at `/var/etc/rak-basicstation/rak-basicstation.toml` on every service start/reload via a shell library (`rak-basicstation.sh`). | Done |
-| OW-03 | Write PEM certificate/key content stored as UCI option strings to discrete files under `/var/etc/rak-basicstation/` (mode 0644 for certs, 0600 for keys); omit the corresponding TOML path when the option is empty. | Done |
-| OW-04 | Provide a LuCI web UI package (`luci-app-rak-basicstation`) with tabbed forms for Backend (concentratord slot, context caching), LNS (server URI, certificates), and CUPS settings. | Done |
+| OW-01 | Provide an OpenWrt package (`stationd`) that installs the binary, a procd init script, and a default UCI config to `/etc/config/stationd`. | Done |
+| OW-02 | Translate the flat UCI config to a TOML file at `/var/etc/stationd/stationd.toml` on every service start/reload via a shell library (`stationd.sh`). | Done |
+| OW-03 | Write PEM certificate/key content stored as UCI option strings to discrete files under `/var/etc/stationd/` (mode 0644 for certs, 0600 for keys); omit the corresponding TOML path when the option is empty. | Done |
+| OW-04 | Provide a LuCI web UI package (`luci-app-stationd`) with tabbed forms for Backend (concentratord slot, context caching), LNS (server URI, certificates), and CUPS settings. | Done |
 | OW-05 | Register the service with procd for automatic respawn and config-file-triggered reloads. | Done |
+| OW-06 | Declare `/etc/config/stationd` as a conffile, and carry a configuration from the package's pre-0.4.0 name (`/etc/config/rak-basicstation`) over on sysupgrade or opkg install, before the service first starts, without overwriting an edited config. | Done |
 
 ## 6. Non-Functional Requirements
 
@@ -189,7 +190,7 @@ Global state uses `LazyLock<RwLock<T>>` for read-heavy data (router config, gate
 | NFR-04 | Logging to stdout or syslog, configurable log level. | Done | Done |
 | NFR-05 | No unsafe code in the crate (ZMQ is in a dependency). | Zero `unsafe` blocks | Done |
 | NFR-06 | Debian packaging metadata (`cargo-deb`). | .deb with systemd unit | Done |
-| NFR-07 | OpenWrt packaging for MIPSEL gateways: `rak-basicstation` (.ipk) and `luci-app-rak-basicstation` (.ipk). | Built via OpenWrt build system from `openwrt/` | Done |
+| NFR-07 | OpenWrt packaging for MIPSEL gateways: `stationd` (.ipk) and `luci-app-stationd` (.ipk). | Built via OpenWrt build system from `openwrt/` | Done |
 
 ## 7. Supported Platforms
 
@@ -274,7 +275,7 @@ The `fake_concentratord` example binary (`examples/fake_concentratord.rs`) simul
 
 ```sh
 cargo build --release
-./target/release/rak-basicstation -c /etc/rak-basicstation/rak-basicstation.toml
+./target/release/stationd -c /etc/stationd/stationd.toml
 ```
 
 ### 10.2 Docker
@@ -289,9 +290,11 @@ docker compose up -d
 
 `cargo-deb` metadata is defined in `Cargo.toml`. The package installs:
 
-- Binary to `/usr/bin/rak-basicstation`
-- Config to `/etc/rak-basicstation/rak-basicstation.toml`
+- Binary to `/usr/bin/stationd`
+- Config to `/etc/stationd/stationd.toml`, plus a pristine copy in `/usr/share/stationd/`
 - Systemd service unit (enabled on install)
+
+It conflicts with, replaces and provides `rak-basicstation`, the package's name up to 0.3.x. On first install the `postinst` carries an old configuration and CUPS credentials over.
 
 ### 10.4 OpenWrt Package
 
@@ -299,16 +302,16 @@ Two packages in `openwrt/` are built with the OpenWrt build system and produce `
 
 | Package | Installs |
 |---|---|
-| `rak-basicstation` | Binary (`/usr/bin/rak-basicstation`), init script (`/etc/init.d/rak-basicstation`), config helper (`/lib/functions/rak-basicstation.sh`), default UCI config (`/etc/config/rak-basicstation`) |
-| `luci-app-rak-basicstation` | LuCI view and menu entry under **RAK → BasicStation Forwarder** |
+| `stationd` | Binary (`/usr/bin/stationd`), init script (`/etc/init.d/stationd`), config helper (`/lib/functions/stationd.sh`), default UCI config (`/etc/config/stationd`, a conffile) and its pristine copy (`/usr/share/stationd/`), migration script (`/etc/uci-defaults/90_stationd_migrate`) |
+| `luci-app-stationd` | LuCI view and menu entry under **RAK → Basics Station** |
 
-On each start or reload, `rak-basicstation.sh` generates `/var/etc/rak-basicstation/rak-basicstation.toml` from the UCI config and writes any certificate/key content to files in the same directory.
+On each start or reload, `stationd.sh` generates `/var/etc/stationd/stationd.toml` from the UCI config and writes any certificate/key content to files in the same directory.
 
 ```sh
 # Inside an OpenWrt build tree with openwrt/ added as a local feed:
-./scripts/feeds update -a && ./scripts/feeds install rak-basicstation luci-app-rak-basicstation
-make package/rak-basicstation/compile
-make package/luci-app-rak-basicstation/compile
+./scripts/feeds update -a && ./scripts/feeds install stationd luci-app-stationd
+make package/stationd/compile
+make package/luci-app-stationd/compile
 ```
 
 ## 11. Known Limitations

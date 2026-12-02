@@ -202,7 +202,7 @@ impl Default for Cups {
             ca_cert: "".into(),
             tls_cert: "".into(),
             tls_key: "".into(),
-            credentials_dir: "/var/lib/rak-basicstation/credentials".into(),
+            credentials_dir: "/var/lib/stationd/credentials".into(),
             sig_keys: vec![],
         }
     }

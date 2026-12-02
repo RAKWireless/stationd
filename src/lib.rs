@@ -8,3 +8,39 @@ pub mod cups;
 pub mod lns;
 pub mod logging;
 pub mod metadata;
+
+/// Identifies this daemon to the LNS (`firmware` in the `version` message) and to CUPS
+/// (`package` in `update-info`). CUPS servers match update rules against this string, so
+/// it is built from the crate metadata rather than written out by hand in each place.
+pub fn firmware_version(backend: impl std::fmt::Display) -> String {
+    format!(
+        "{} v{} ({} backend)",
+        env!("CARGO_PKG_NAME"),
+        env!("CARGO_PKG_VERSION"),
+        backend
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::BackendType;
+
+    #[test]
+    fn firmware_version_names_the_daemon() {
+        assert_eq!(
+            firmware_version(BackendType::Concentratord),
+            format!(
+                "stationd v{} (concentratord backend)",
+                env!("CARGO_PKG_VERSION")
+            )
+        );
+        assert_eq!(
+            firmware_version(BackendType::SemtechUdp),
+            format!(
+                "stationd v{} (semtech_udp backend)",
+                env!("CARGO_PKG_VERSION")
+            )
+        );
+    }
+}

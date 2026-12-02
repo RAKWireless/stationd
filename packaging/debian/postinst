@@ -1,0 +1,75 @@
+#!/bin/sh
+set -e
+
+# Up to version 0.3.x this package was called rak-basicstation. Installing stationd
+# removes it (see Conflicts/Replaces), but dpkg keeps its configuration file until the
+# old package is purged, and the CUPS credentials it received stay on disk. On the first
+# install of stationd, carry both over so the gateway keeps its LNS and CUPS settings.
+#
+# Nothing the operator may have edited is overwritten: the old settings are copied only
+# while /etc/stationd/stationd.toml is still identical to the packaged default. Old
+# credentials are removed only after they were copied. This block can go once no
+# installation can still be upgrading from rak-basicstation.
+
+OLD_CONF=/etc/rak-basicstation/rak-basicstation.toml
+NEW_CONF=/etc/stationd/stationd.toml
+DEFAULT_CONF=/usr/share/stationd/stationd.toml
+OLD_CREDS=/var/lib/rak-basicstation/credentials
+NEW_CREDS=/var/lib/stationd/credentials
+CREDS_KEY='^[[:space:]]*credentials_dir[[:space:]]*='
+
+migrate_credentials() {
+    creds_line=$(grep -E "$CREDS_KEY" "$NEW_CONF" || true)
+    if [ -n "$creds_line" ]; then
+        creds_value=$(echo "$creds_line" | sed -E 's/^[^"]*"([^"]*)".*$/\1/')
+        if [ "$creds_value" != "$OLD_CREDS" ]; then
+            # Explicitly set to something else: the operator chose it, leave it alone.
+            return 0
+        fi
+    fi
+
+    if [ ! -d "$OLD_CREDS" ]; then
+        if [ -n "$creds_line" ]; then
+            sed -i "/$CREDS_KEY/s|\"$OLD_CREDS\"|\"$NEW_CREDS\"|" "$NEW_CONF"
+        fi
+        return 0
+    fi
+
+    if mkdir -p "$NEW_CREDS" && cp -a "$OLD_CREDS/." "$NEW_CREDS/"; then
+        if [ -n "$creds_line" ]; then
+            sed -i "/$CREDS_KEY/s|\"$OLD_CREDS\"|\"$NEW_CREDS\"|" "$NEW_CONF"
+        fi
+        rm -rf "$OLD_CREDS"
+        rmdir /var/lib/rak-basicstation 2>/dev/null || true
+        echo "stationd: moved the CUPS credentials from $OLD_CREDS to $NEW_CREDS."
+    elif [ -n "$creds_line" ]; then
+        echo "stationd: could not copy the CUPS credentials to $NEW_CREDS; $NEW_CONF keeps using $OLD_CREDS." >&2
+    else
+        echo "stationd: could not copy the CUPS credentials to $NEW_CREDS; they stay in $OLD_CREDS, and stationd will fall back to its bootstrap CUPS credentials." >&2
+    fi
+}
+
+migrate_from_rak_basicstation() {
+    if [ ! -f "$OLD_CONF" ]; then
+        return 0
+    fi
+
+    if [ -f "$NEW_CONF" ] && ! cmp -s "$NEW_CONF" "$DEFAULT_CONF"; then
+        echo "stationd: $NEW_CONF has already been changed, so the settings in $OLD_CONF were not copied over it. Merge them by hand if needed." >&2
+        return 0
+    fi
+
+    cp -p "$OLD_CONF" "$NEW_CONF"
+    echo "stationd: copied the settings from $OLD_CONF to $NEW_CONF."
+    migrate_credentials
+}
+
+# An empty $2 means stationd has never been configured on this system before, so this
+# is the one install where a rak-basicstation setup can be waiting to be carried over.
+if [ "$1" = "configure" ] && [ -z "$2" ]; then
+    migrate_from_rak_basicstation
+fi
+
+#DEBHELPER#
+
+exit 0

@@ -1,0 +1,90 @@
+#!/bin/sh
+
+# Up to version 0.3.x this package was called rak-basicstation. stationd does not declare
+# a conflict with it on purpose: opkg refuses to install over a conflicting package, and
+# removing the old one first would delete its configuration file, which it never declared
+# as a conffile. So both can be installed for a moment, and this script carries the old
+# settings and CUPS credentials over, then stops the old service so only one of them runs.
+# Remove the old package afterwards with `opkg remove rak-basicstation`.
+#
+# Nothing the operator may have edited is overwritten: the old settings are copied only
+# while /etc/stationd/stationd.toml is identical to the packaged default. Old credentials
+# are removed only after they were copied. This script can go once no gateway can still
+# be upgrading from rak-basicstation.
+
+# Nothing to migrate while an image is being assembled.
+[ -n "$IPKG_INSTROOT" ] && exit 0
+
+OLD_CONF=/etc/rak-basicstation/rak-basicstation.toml
+NEW_CONF=/etc/stationd/stationd.toml
+DEFAULT_CONF=/usr/share/stationd/stationd.toml
+OLD_CREDS=/var/lib/rak-basicstation/credentials
+NEW_CREDS=/var/lib/stationd/credentials
+OLD_INIT=/etc/init.d/rak-basicstation
+NEW_INIT=/etc/init.d/stationd
+CREDS_KEY='^[[:space:]]*credentials_dir[[:space:]]*='
+
+log() {
+    logger -t stationd "$1" 2>/dev/null
+    echo "stationd: $1"
+}
+
+is_packaged_default() {
+    [ ! -f "$NEW_CONF" ] && return 0
+    [ -f "$DEFAULT_CONF" ] || return 1
+    [ "$(md5sum < "$NEW_CONF")" = "$(md5sum < "$DEFAULT_CONF")" ]
+}
+
+migrate_credentials() {
+    creds_line=$(grep -E "$CREDS_KEY" "$NEW_CONF")
+    if [ -n "$creds_line" ]; then
+        creds_value=$(echo "$creds_line" | sed -E 's/^[^"]*"([^"]*)".*$/\1/')
+        # Explicitly set to something else: the operator chose it, leave it alone.
+        [ "$creds_value" = "$OLD_CREDS" ] || return 0
+    fi
+
+    if [ ! -d "$OLD_CREDS" ]; then
+        [ -n "$creds_line" ] && sed -i "/$CREDS_KEY/s|\"$OLD_CREDS\"|\"$NEW_CREDS\"|" "$NEW_CONF"
+        return 0
+    fi
+
+    if mkdir -p "$NEW_CREDS" && cp -a "$OLD_CREDS/." "$NEW_CREDS/"; then
+        [ -n "$creds_line" ] && sed -i "/$CREDS_KEY/s|\"$OLD_CREDS\"|\"$NEW_CREDS\"|" "$NEW_CONF"
+        rm -rf "$OLD_CREDS"
+        rmdir /var/lib/rak-basicstation 2>/dev/null
+        log "moved the CUPS credentials from $OLD_CREDS to $NEW_CREDS"
+    elif [ -n "$creds_line" ]; then
+        log "could not copy the CUPS credentials to $NEW_CREDS; $NEW_CONF keeps using $OLD_CREDS"
+    else
+        log "could not copy the CUPS credentials to $NEW_CREDS; they stay in $OLD_CREDS, and stationd will fall back to its bootstrap CUPS credentials"
+    fi
+    return 0
+}
+
+[ -f "$OLD_CONF" ] || exit 0
+
+# Only one of the two may run: both would bind the same backend sockets.
+was_enabled=0
+if [ -x "$OLD_INIT" ]; then
+    "$OLD_INIT" enabled && was_enabled=1
+    "$OLD_INIT" stop
+    "$OLD_INIT" disable
+fi
+
+if is_packaged_default; then
+    cp -p "$OLD_CONF" "$NEW_CONF"
+    log "copied the settings from $OLD_CONF to $NEW_CONF"
+    migrate_credentials
+    # Renamed rather than deleted, so a reinstall finds nothing left to migrate and the
+    # original stays at hand.
+    mv "$OLD_CONF" "$OLD_CONF.migrated"
+else
+    log "$NEW_CONF has already been changed, so the settings in $OLD_CONF were not copied over it; merge them by hand if needed"
+fi
+
+if [ "$was_enabled" = 1 ]; then
+    "$NEW_INIT" enable
+    "$NEW_INIT" restart
+fi
+
+exit 0

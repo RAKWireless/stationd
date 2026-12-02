@@ -1,14 +1,14 @@
-# Plan: Load Test Utility for RAK BasicStation
+# Plan: Load Test Utility for stationd
 
 ## Context
 
-We need a standalone load test tool that exercises `rak-basicstation` end-to-end by
+We need a standalone load test tool that exercises `stationd` end-to-end by
 simulating both sides simultaneously: a fake backend (Concentratord ZMQ or Semtech UDP)
 injecting uplinks, and a fake LNS (WebSocket server) receiving them and optionally
 sending downlinks back. The tool measures throughput, latency, and message loss.
 
 ```
-[Load Tester]                [rak-basicstation]              [Load Tester]
+[Load Tester]                    [stationd]                  [Load Tester]
  Fake Backend  ──uplinks──►  Backend ──► LNS client  ──►   Fake LNS Server
  (ZMQ or UDP)  ◄──downlinks──         ◄── WebSocket ◄──   (WebSocket server)
 ```
@@ -46,11 +46,11 @@ cargo run --example load_test -- \
 | `--zmq-event-bind` | `ipc:///tmp/lt_event` | ZMQ PUB socket bind |
 | `--zmq-command-bind` | `ipc:///tmp/lt_command` | ZMQ REP socket bind |
 | `--udp-target` | `127.0.0.1:1700` | Semtech UDP target address |
-| `--generate-config` | _(flag)_ | Print a rak-basicstation TOML config matching the current flags and exit |
+| `--generate-config` | _(flag)_ | Print a stationd TOML config matching the current flags and exit |
 
 ### `--generate-config` Subcommand
 
-When `--generate-config` is passed, the tool prints a complete rak-basicstation TOML
+When `--generate-config` is passed, the tool prints a complete stationd TOML
 config to stdout (no test is run). The config uses the same endpoint addresses, backend
 type, and gateway ID as the current CLI flags, so the user can pipe it directly:
 
@@ -130,20 +130,20 @@ main()
 ### 1. Startup Sequence
 
 1. Load tester starts fake LNS (TCP listener) and fake backend (ZMQ or UDP)
-2. User starts `rak-basicstation` configured to use the load tester's endpoints
+2. User starts `stationd` configured to use the load tester's endpoints
 3. Backend handshake:
    - **Concentratord**: `GetGatewayId` on REP → respond with gateway_id
    - **Semtech UDP**: Fake backend sends PULL_DATA every 5s to register
 4. LNS handshake:
-   - rak-basicstation opens WebSocket to `/router-info` → fake LNS responds with MUXS URI
-   - rak-basicstation opens main WebSocket → sends `version` → fake LNS sends `router_config`
-   - **Concentratord**: rak-basicstation sends `SetGatewayConfiguration` on REP → fake backend acks
+   - stationd opens WebSocket to `/router-info` → fake LNS responds with MUXS URI
+   - stationd opens main WebSocket → sends `version` → fake LNS sends `router_config`
+   - **Concentratord**: stationd sends `SetGatewayConfiguration` on REP → fake backend acks
 5. Load tester detects readiness (first `version` message received) → starts uplink generation
 
 ### 2. Uplink Flow
 
 ```
-Fake Backend                    rak-basicstation                 Fake LNS
+Fake Backend                    stationd                 Fake LNS
     │                                │                               │
     │── gw::Event{UplinkFrame} ────►│                               │
     │   (seq_num in FRMPayload)     │── {"msgtype":"updf",...} ───►│
@@ -154,7 +154,7 @@ Fake Backend                    rak-basicstation                 Fake LNS
 ### 3. Downlink Flow (when triggered)
 
 ```
-Fake LNS                        rak-basicstation                 Fake Backend
+Fake LNS                        stationd                 Fake Backend
     │                                │                               │
     │── {"msgtype":"dnmsg",...} ───►│                               │
     │   (echo xtime, rctx)         │── SendDownlinkFrame ────────►│
@@ -367,7 +367,7 @@ cargo run --example load_test -- --rate 10 --duration 30s --generate-config > /t
 # Terminal 1: start load tester
 cargo run --example load_test -- --rate 10 --duration 30s
 
-# Terminal 2: start rak-basicstation with generated config
+# Terminal 2: start stationd with generated config
 cargo run -- -c /tmp/lt.toml
 
 # Observe progress output in terminal 1, final report after 30s

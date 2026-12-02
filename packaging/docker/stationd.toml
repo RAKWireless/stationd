@@ -1,4 +1,4 @@
-# rak-basicstation Docker configuration template.
+# stationd Docker configuration template.
 #
 # This file uses ${VAR_NAME} placeholders that are substituted at runtime
 # from environment variables defined in docker-compose.yml.
@@ -31,9 +31,9 @@
   server="${LNS_SERVER}"
   discovery_endpoint=""
   reconnect_interval="${LNS_RECONNECT_INTERVAL}"
-  ca_cert="/etc/rak-basicstation/certs/tc.trust"
-  tls_cert="/etc/rak-basicstation/certs/tc.cert"
-  tls_key="/etc/rak-basicstation/certs/tc.key"
+  ca_cert="/etc/stationd/certs/tc.trust"
+  tls_cert="/etc/stationd/certs/tc.cert"
+  tls_key="/etc/stationd/certs/tc.key"
 
 
 [cups]
@@ -41,8 +41,8 @@
   server="${CUPS_SERVER}"
   oksync_interval="24h"
   resync_interval="1m"
-  ca_cert="/etc/rak-basicstation/certs/cups.trust"
-  tls_cert="/etc/rak-basicstation/certs/cups.cert"
-  tls_key="/etc/rak-basicstation/certs/cups.key"
-  credentials_dir="/var/lib/rak-basicstation/credentials"
+  ca_cert="/etc/stationd/certs/cups.trust"
+  tls_cert="/etc/stationd/certs/cups.cert"
+  tls_key="/etc/stationd/certs/cups.key"
+  credentials_dir="/var/lib/stationd/credentials"
   sig_keys=[]

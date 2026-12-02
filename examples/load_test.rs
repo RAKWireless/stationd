@@ -1,11 +1,11 @@
-//! Load test utility for rak-basicstation.
+//! Load test utility for stationd.
 //!
 //! Simulates both sides simultaneously: a fake backend (Concentratord ZMQ or Semtech UDP)
 //! injecting uplinks, and a fake LNS (WebSocket server) receiving them and optionally
 //! sending downlinks back. Measures throughput, latency, and message loss.
 //!
 //! ```text
-//! [Load Tester]                [rak-basicstation]              [Load Tester]
+//! [Load Tester]                    [stationd]                  [Load Tester]
 //!  Fake Backend  ──uplinks──►  Backend ──► LNS client  ──►   Fake LNS Server
 //!  (ZMQ or UDP)  ◄──downlinks──         ◄── WebSocket ◄──   (WebSocket server)
 //! ```
@@ -13,7 +13,7 @@
 //! Usage:
 //!   cargo run --example load_test -- --rate 10 --duration 30
 //!
-//! Generate a matching rak-basicstation config:
+//! Generate a matching stationd config:
 //!   cargo run --example load_test -- --generate-config > /tmp/lt.toml
 //!   cargo run -- -c /tmp/lt.toml
 
@@ -40,7 +40,7 @@ const EU868_FREQS: [u32; 8] = [
 ];
 
 #[derive(Parser, Clone)]
-#[command(name = "load_test", about = "Load test utility for rak-basicstation")]
+#[command(name = "load_test", about = "Load test utility for stationd")]
 struct Args {
     /// Uplinks per second
     #[arg(long, default_value = "10")]
@@ -78,7 +78,7 @@ struct Args {
     #[arg(long, default_value = "127.0.0.1:1700")]
     udp_target: String,
 
-    /// Print a matching rak-basicstation TOML config and exit
+    /// Print a matching stationd TOML config and exit
     #[arg(long)]
     generate_config: bool,
 }
@@ -163,7 +163,7 @@ fn generate_config(args: &Args) {
     );
 }
 
-/// EU868 router_config JSON sent to rak-basicstation on connection.
+/// EU868 router_config JSON sent to stationd on connection.
 fn router_config_json() -> String {
     let mux_time = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -544,8 +544,8 @@ fn zmq_pub_publisher(state: Arc<SharedState>) {
         .unwrap_or_else(|e| panic!("ZMQ PUB bind failed ({}): {}", state.args.zmq_event_bind, e));
     println!("ZMQ PUB bound on {}", state.args.zmq_event_bind);
 
-    // Wait for readiness (rak-basicstation connected to LNS and received router_config).
-    println!("Waiting for rak-basicstation to connect...");
+    // Wait for readiness (stationd connected to LNS and received router_config).
+    println!("Waiting for stationd to connect...");
     while !state.ready.load(Ordering::Acquire) {
         if state.shutdown.load(Ordering::Relaxed) {
             return;
@@ -904,7 +904,7 @@ async fn main() {
         return;
     }
 
-    println!("=== rak-basicstation Load Test ===");
+    println!("=== stationd Load Test ===");
     println!("Backend:         {}", args.backend);
     println!("Rate:            {} msg/s", args.rate);
     println!("Duration:        {}s", args.duration);
@@ -988,7 +988,7 @@ async fn main() {
     }
 
     println!();
-    println!("Waiting for rak-basicstation to connect...");
+    println!("Waiting for stationd to connect...");
     println!("Start it with a matching config, e.g.:");
     println!("  cargo run --example load_test -- --generate-config > /tmp/lt.toml");
     println!("  cargo run -- -c /tmp/lt.toml");

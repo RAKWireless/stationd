@@ -39,7 +39,7 @@ pub async fn post_update_info(
         "tcCredCrc": tc_cred_crc,
         "station": "2.0.6(linux/std)",
         "model": std::env::consts::ARCH,
-        "package": format!("rak-basicstation v{} ({} backend)", env!("CARGO_PKG_VERSION"), conf.backend.enabled),
+        "package": crate::firmware_version(&conf.backend.enabled),
         "keys": sig_key_crcs,
     });
 

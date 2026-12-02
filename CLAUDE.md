@@ -2,7 +2,7 @@
 
 ## Project overview
 
-`rak-basicstation` is a Rust LoRaWAN packet forwarder implementing the
+`stationd` is a Rust LoRaWAN packet forwarder implementing the
 [LoRa Basics Station](https://doc.sm.tc/station/) (LNS + CUPS) protocol. It bridges
 gateway hardware to a LoRaWAN Network Server over WebSocket/TLS, with optional remote
 configuration via CUPS (HTTPS).
@@ -11,7 +11,7 @@ Two hardware backends are supported, selected at runtime via config:
 - **`concentratord`** — ChirpStack Concentratord over ZMQ IPC (default)
 - **`semtech_udp`** — Semtech UDP Packet Forwarder protocol (port 1700)
 
-Current version: **0.3.1**. Targets: x86_64, aarch64, armv7, armv5te, mipsel (RAK OpenWrt).
+Current version: **0.4.0**. Targets: x86_64, aarch64, armv7, armv5te, mipsel (RAK OpenWrt).
 
 Deployment packaging lives in `packaging/`:
 - `packaging/docker/` — Docker config template + entrypoint script
@@ -60,9 +60,11 @@ change.
 | `src/backend/semtech_udp/mod.rs` | Semtech UDP packet forwarder backend |
 | `src/cups/mod.rs` | CUPS update loop (HTTPS, credential persistence) |
 | `src/metadata.rs` | Static and command-sourced gateway metadata attached to uplinks |
-| `openwrt/rak-basicstation/files/rak-basicstation.sh` | UCI → TOML config generator; called by the init script on every start/reload |
-| `openwrt/rak-basicstation/files/rak-basicstation.config` | Default UCI config template installed to `/etc/config/rak-basicstation` |
-| `openwrt/luci-app-rak-basicstation/htdocs/luci-static/resources/view/rak/rak-basicstation.js` | LuCI view (tabbed form for Backend, LNS, CUPS) |
+| `openwrt/stationd/files/stationd.sh` | UCI → TOML config generator; called by the init script on every start/reload |
+| `openwrt/stationd/files/stationd.config` | Default UCI config template installed to `/etc/config/stationd` |
+| `openwrt/luci-app-stationd/htdocs/luci-static/resources/view/rak/stationd.js` | LuCI view (tabbed form for Backend, LNS, CUPS) |
+| `openwrt/stationd/files/stationd.uci-defaults` | Moves a `rak-basicstation` UCI config (pre-0.4.0 name) over on install or sysupgrade |
+| `packaging/debian/postinst`, `packaging/vendor/rak/mipsel_24kc/files/postinst` | Carry a `rak-basicstation` config and CUPS credentials over on first install |
 
 ## xtime encoding
 

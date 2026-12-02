@@ -1,6 +1,6 @@
 # Examples
 
-Test utilities for exercising rak-basicstation without real gateway hardware.
+Test utilities for exercising stationd without real gateway hardware.
 
 ## Fake Concentratord
 
@@ -23,7 +23,7 @@ stats_interval = 30
   interval = 10
 ```
 
-**2.** Update `rak-basicstation.toml` to match the ZMQ URLs:
+**2.** Update `stationd.toml` to match the ZMQ URLs:
 
 ```toml
 [backend.concentratord]
@@ -41,7 +41,7 @@ cargo run --example fake_concentratord -- -c /path/to/config.toml
 **4.** In another terminal, start the service:
 
 ```sh
-cargo run -- -c /path/to/rak-basicstation.toml
+cargo run -- -c /path/to/stationd.toml
 ```
 
 The fake concentratord:
@@ -51,10 +51,10 @@ The fake concentratord:
 
 ## Load Test
 
-`load_test.rs` exercises rak-basicstation end-to-end by simulating both sides simultaneously: a fake backend (Concentratord ZMQ or Semtech UDP) injecting uplinks, and a fake LNS (WebSocket server) receiving them and optionally sending downlinks back. It measures throughput, latency (p50/p95/p99), and message loss.
+`load_test.rs` exercises stationd end-to-end by simulating both sides simultaneously: a fake backend (Concentratord ZMQ or Semtech UDP) injecting uplinks, and a fake LNS (WebSocket server) receiving them and optionally sending downlinks back. It measures throughput, latency (p50/p95/p99), and message loss.
 
 ```text
-[Load Tester]                [rak-basicstation]              [Load Tester]
+[Load Tester]                    [stationd]                  [Load Tester]
  Fake Backend  ──uplinks──►  Backend ──► LNS client  ──►   Fake LNS Server
  (ZMQ or UDP)  ◄──downlinks──         ◄── WebSocket ◄──   (WebSocket server)
 ```
@@ -66,7 +66,7 @@ The fake concentratord:
 cargo run --example load_test -- --generate-config > /tmp/lt.toml
 cargo run --example load_test -- --rate 10 --duration 30
 
-# Terminal 2: start rak-basicstation with the generated config
+# Terminal 2: start stationd with the generated config
 cargo run -- -c /tmp/lt.toml
 ```
 
@@ -91,11 +91,11 @@ cargo run -- -c /tmp/lt_udp.toml
 | `--zmq-event-bind` | `ipc:///tmp/lt_event` | ZMQ PUB socket bind |
 | `--zmq-command-bind` | `ipc:///tmp/lt_command` | ZMQ REP socket bind |
 | `--udp-target` | `127.0.0.1:1700` | Semtech UDP target address |
-| `--generate-config` | _(flag)_ | Print a matching rak-basicstation TOML config and exit |
+| `--generate-config` | _(flag)_ | Print a matching stationd TOML config and exit |
 
 ### Config generation
 
-The `--generate-config` flag prints a complete rak-basicstation TOML config to stdout (no test is run). The config uses the same endpoint addresses, backend type, and gateway ID as the current CLI flags, so you can pipe it directly to a file:
+The `--generate-config` flag prints a complete stationd TOML config to stdout (no test is run). The config uses the same endpoint addresses, backend type, and gateway ID as the current CLI flags, so you can pipe it directly to a file:
 
 ```sh
 # Generate with custom settings

@@ -63,7 +63,7 @@ pub async fn run(
     let version_msg = VersionMessage {
         msgtype: "version".to_string(),
         station: "2.0.6(linux/std)".to_string(),
-        firmware: format!("rak-basicstation v{} ({} backend)", env!("CARGO_PKG_VERSION"), conf.backend.enabled),
+        firmware: crate::firmware_version(&conf.backend.enabled),
         package: String::new(),
         model: std::env::consts::ARCH.to_string(),
         protocol: 2,

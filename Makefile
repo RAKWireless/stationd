@@ -46,7 +46,7 @@ package-x86_64-unknown-linux-musl:
 	mkdir -p dist
 
 	# .tar.gz
-	tar -czvf dist/rak-basicstation_$(PKG_VERSION)_amd64.tar.gz -C target/x86_64-unknown-linux-musl/release rak-basicstation
+	tar -czvf dist/stationd_$(PKG_VERSION)_amd64.tar.gz -C target/x86_64-unknown-linux-musl/release stationd
 
 	# .deb
 	cargo deb --target x86_64-unknown-linux-musl --no-build --no-strip
@@ -57,7 +57,7 @@ package-aarch64-unknown-linux-musl:
 	mkdir -p dist
 
 	# .tar.gz
-	tar -czvf dist/rak-basicstation_$(PKG_VERSION)_arm64.tar.gz -C target/aarch64-unknown-linux-musl/release rak-basicstation
+	tar -czvf dist/stationd_$(PKG_VERSION)_arm64.tar.gz -C target/aarch64-unknown-linux-musl/release stationd
 
 	# .deb
 	cargo deb --target aarch64-unknown-linux-musl --no-build --no-strip
@@ -68,7 +68,7 @@ package-armv7-unknown-linux-musleabihf:
 	mkdir -p dist
 
 	# .tar.gz
-	tar -czvf dist/rak-basicstation_$(PKG_VERSION)_armv7hf.tar.gz -C target/armv7-unknown-linux-musleabihf/release rak-basicstation
+	tar -czvf dist/stationd_$(PKG_VERSION)_armv7hf.tar.gz -C target/armv7-unknown-linux-musleabihf/release stationd
 
 	# .deb
 	cargo deb --target armv7-unknown-linux-musleabihf --no-build --no-strip
@@ -79,7 +79,7 @@ package-armv5te-unknown-linux-musleabi:
 	mkdir -p dist
 
 	# .tar.gz
-	tar -czvf dist/rak-basicstation_$(PKG_VERSION)_armv5te.tar.gz -C target/armv5te-unknown-linux-musleabi/release rak-basicstation
+	tar -czvf dist/stationd_$(PKG_VERSION)_armv5te.tar.gz -C target/armv5te-unknown-linux-musleabi/release stationd
 
 	# .deb
 	cargo deb --target armv5te-unknown-linux-musleabi --no-build --no-strip

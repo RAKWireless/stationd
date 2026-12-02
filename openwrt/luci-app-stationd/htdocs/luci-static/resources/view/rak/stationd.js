@@ -7,8 +7,8 @@ return view.extend({
     render: function() {
         var m, s, o;
 
-        m = new form.Map('rak-basicstation',
-            _('RAK BasicStation Forwarder'),
+        m = new form.Map('stationd',
+            _('Basics Station'),
             _('Configuration for the LoRa Basics Station protocol forwarder.'));
 
         m.tabbed = true;
@@ -40,7 +40,7 @@ return view.extend({
         o.value('ipc:///tmp/gateway_relay_event',       _('Gateway Mesh'));
         o.rmempty = false;
         o.onchange = function(target, section_id, value) {
-            uci.set('rak-basicstation', section_id, 'concentratord_command_url',
+            uci.set('stationd', section_id, 'concentratord_command_url',
                 value.replace('_event', '_command'));
         };
 

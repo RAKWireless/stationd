@@ -2,6 +2,55 @@
 
 All notable changes to this project are documented here.
 
+## [0.4.0] — Unreleased
+
+### Changed
+- **The project is renamed from `rak-basicstation` to `stationd`.** It is not tied to RAK
+  hardware, and it is not a port of Semtech's C Basics Station. It implements the LNS and
+  CUPS protocols on top of an existing radio stack. The repository moves to
+  `github.com/RAKWireless/stationd`, and the old URL redirects. Every name and path changes:
+
+  | Item | Before | After |
+  |---|---|---|
+  | Crate and binary | `rak-basicstation` | `stationd` |
+  | Config file (Debian, Docker, RAK mipsel IPK) | `/etc/rak-basicstation/rak-basicstation.toml` | `/etc/stationd/stationd.toml` |
+  | Default CUPS credentials directory | `/var/lib/rak-basicstation/credentials` | `/var/lib/stationd/credentials` |
+  | systemd unit | `rak-basicstation.service` | `stationd.service` |
+  | OpenWrt packages | `rak-basicstation`, `luci-app-rak-basicstation` | `stationd`, `luci-app-stationd` |
+  | UCI config | `/etc/config/rak-basicstation` | `/etc/config/stationd` |
+  | OpenWrt CUPS credentials | `/etc/rak-basicstation/credentials` | `/etc/stationd/credentials` |
+  | OpenWrt generated config | `/var/etc/rak-basicstation/` | `/var/etc/stationd/` |
+  | LuCI menu | "BasicStation Forwarder" | "Basics Station" |
+  | Docker image | `rak-basicstation` | `rakwireless/stationd` |
+  | Release tarballs | `rak-basicstation_<version>_<arch>.tar.gz` | `stationd_<version>_<arch>.tar.gz` |
+
+- **The version reported to the LNS (`firmware`) and to CUPS (`package`) is now
+  `stationd v<version> (<backend> backend)`, and the syslog tag is `stationd`.** CUPS
+  release rules and log filters that match `rak-basicstation` need updating.
+
+### Added
+- **Upgrades from `rak-basicstation` carry the settings over** on all package formats. See
+  "Upgrading from rak-basicstation" in the README.
+  - The OpenWrt package ships `/etc/uci-defaults/90_stationd_migrate`, which moves the UCI
+    config on sysupgrade or opkg install before the service starts. The OpenWrt and mipsel
+    packages don't conflict with `rak-basicstation`, so they can be installed next to it
+    while this runs.
+  - The Debian package conflicts with, replaces and provides `rak-basicstation`. Its
+    `postinst` copies the old config on first install.
+  - The mipsel IPK `postinst` copies the old config and carries over whether the service
+    was enabled.
+  - In every case, an already-edited new config is never overwritten, and CUPS credentials
+    are removed from the old directory only after they were copied.
+
+### Fixed
+- **opkg upgrades no longer reset the settings.** The OpenWrt package now declares
+  `/etc/config/stationd` as a conffile, and the RAK mipsel IPK declares
+  `/etc/stationd/stationd.toml`.
+- The OpenWrt package Makefile in this repository named version 0.3.1 while the crate was
+  at 0.3.2. It now matches the crate.
+- **The mipsel and armv5te builds work again.** 0.3.2's mesh fix used a 64-bit atomic for
+  the synthesized uplink counter, and neither target has one. A mutex replaces it.
+
 ## [0.3.2] — 2026-07-27
 
 ### Fixed
