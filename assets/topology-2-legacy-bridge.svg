@@ -38,7 +38,7 @@
 <g id="node3" class="node">
 <title>RB</title>
 <path fill="#d4edda" stroke="#28a745" stroke-width="2" d="M456.4,-55C456.4,-55 376.6,-55 376.6,-55 370.6,-55 364.6,-49 364.6,-43 364.6,-43 364.6,-31 364.6,-31 364.6,-25 370.6,-19 376.6,-19 376.6,-19 456.4,-19 456.4,-19 462.4,-19 468.4,-25 468.4,-31 468.4,-31 468.4,-43 468.4,-43 468.4,-49 462.4,-55 456.4,-55"/>
-<text xml:space="preserve" text-anchor="middle" x="416.5" y="-33.3" font-family="Helvetica,sans-Serif" font-size="11.00">rak&#45;basicstation</text>
+<text xml:space="preserve" text-anchor="middle" x="416.5" y="-33.3" font-family="Helvetica,sans-Serif" font-size="11.00">stationd</text>
 </g>
 <!-- PF&#45;&gt;RB -->
 <g id="edge2" class="edge">

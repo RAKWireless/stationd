@@ -111,7 +111,7 @@
 <g id="node7" class="node">
 <title>RB</title>
 <path fill="#d4edda" stroke="#28a745" stroke-width="2" d="M734.25,-57.7C734.25,-57.7 626.7,-57.7 626.7,-57.7 620.7,-57.7 614.7,-51.7 614.7,-45.7 614.7,-45.7 614.7,-28.3 614.7,-28.3 614.7,-22.3 620.7,-16.3 626.7,-16.3 626.7,-16.3 734.25,-16.3 734.25,-16.3 740.25,-16.3 746.25,-22.3 746.25,-28.3 746.25,-28.3 746.25,-45.7 746.25,-45.7 746.25,-51.7 740.25,-57.7 734.25,-57.7"/>
-<text xml:space="preserve" text-anchor="middle" x="680.47" y="-40.05" font-family="Helvetica,sans-Serif" font-size="11.00">rak&#45;basicstation</text>
+<text xml:space="preserve" text-anchor="middle" x="680.47" y="-40.05" font-family="Helvetica,sans-Serif" font-size="11.00">stationd</text>
 <text xml:space="preserve" text-anchor="middle" x="680.47" y="-26.55" font-family="Helvetica,sans-Serif" font-size="11.00">context_caching=true</text>
 </g>
 <!-- BGM&#45;&gt;RB -->
