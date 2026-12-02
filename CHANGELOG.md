@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented here.
 
-## [0.4.0] — Unreleased
+## [0.4.0] — 2026-12-02
 
 ### Changed
 - **The project is renamed from `rak-basicstation` to `stationd`.** It is not tied to RAK
