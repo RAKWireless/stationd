@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::{
-    atomic::{AtomicBool, AtomicI64, Ordering},
+    atomic::{AtomicBool, Ordering},
     Arc, LazyLock, Mutex, RwLock,
 };
 use std::time::{Duration, Instant};
@@ -73,7 +73,11 @@ const SYNTHETIC_XTIME_FLAG: i64 = 1 << 47;
 /// Monotonic source for synthesized counters, in microseconds since process start.
 static XTIME_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 /// Last synthesized counter, to guarantee strict monotonicity.
-static LAST_SYNTHETIC_US: AtomicI64 = AtomicI64::new(0);
+///
+/// A mutex rather than an `AtomicI64`: 32-bit targets such as MIPS have no 64-bit
+/// atomics, and the counter needs more than 32 bits. Only uplinks that need a synthesized
+/// counter (mesh-relayed ones) take this lock, so contention is negligible.
+static LAST_SYNTHETIC_US: Mutex<i64> = Mutex::new(0);
 
 /// Reconstruct the `xtime` for an uplink.
 ///
@@ -91,12 +95,11 @@ pub(crate) fn uplink_xtime(session: u8, context: &[u8]) -> i64 {
     let counter = if is_mesh_context(context) || context.len() < 4 {
         let now_us = XTIME_EPOCH.elapsed().as_micros() as i64 & 0x0000_7FFF_FFFF_FFFF;
         // Strictly increasing even if two uplinks land in the same microsecond.
-        let unique = LAST_SYNTHETIC_US
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |prev| {
-                Some(if now_us > prev { now_us } else { prev + 1 })
-            })
-            .map(|prev| if now_us > prev { now_us } else { prev + 1 })
-            .unwrap_or(now_us);
+        let unique = {
+            let mut last = LAST_SYNTHETIC_US.lock().unwrap();
+            *last = if now_us > *last { now_us } else { *last + 1 };
+            *last
+        };
         SYNTHETIC_XTIME_FLAG | unique
     } else {
         u32::from_be_bytes([context[0], context[1], context[2], context[3]]) as i64
