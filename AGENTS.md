@@ -53,13 +53,13 @@ change.
 | `src/cmd/configfile.rs` | Handlebars template for the `configfile` subcommand output |
 | `src/lns/mod.rs` | LNS connection loop, global state, `send_uplink()`, context cache |
 | `src/lns/uplink.rs` | Converts `gw::UplinkFrame` → BasicStation JSON; assembles `xtime` |
-| `src/lns/downlink.rs` | Converts BasicStation `dnmsg` → `gw::DownlinkFrame` |
+| `src/lns/downlink.rs` | Converts BasicStation `dnmsg`/`dnsched` → `gw::DownlinkFrame`; `transmit` is the only path to the backend; `dntxed` only for an accepted window |
 | `src/lns/websocket.rs` | WebSocket lifecycle, writer task, reconnect loop |
 | `src/lns/router_config.rs` | Applies `router_config` (channel plan, DR table) from LNS |
 | `src/lns/discovery.rs` | Router discovery (`GET /router-info`), EUI-64 → ID6 |
 | `src/lns/session.rs` | Session tag, the extended counter, backend reset detection (in place or by reconnecting) |
-| `src/backend/concentratord.rs` | ZMQ event/command sockets |
-| `src/backend/semtech_udp/mod.rs` | Semtech UDP packet forwarder backend |
+| `src/backend/concentratord.rs` | ZMQ event/command sockets; `SendDownlinkFrame` sent once (500 ms), other commands retried |
+| `src/backend/semtech_udp/mod.rs` | Semtech UDP packet forwarder backend; one token per `PULL_RESP` attempt, result from `TX_ACK` |
 | `src/cups/mod.rs` | CUPS update loop: reports the sets in use, validates and commits updates |
 | `src/tls.rs` | PEM/DER credential parsing and the rustls client config shared by LNS, discovery and CUPS |
 | `src/credentials/` | The credential set and URI in effect (`effective()`), the CUPS credential store (generation folders + atomic pointer), CRCs |

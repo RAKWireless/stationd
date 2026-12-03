@@ -747,7 +747,6 @@ pub struct TxPk {
 
 pub struct TxAck {
     pub random_token: u16,
-    #[allow(dead_code)]
     pub gateway_id: [u8; 8],
     pub payload: Option<TxAckPayload>,
 }
@@ -786,6 +785,15 @@ impl TxAck {
         })
     }
 
+    /// The `warn` of a `TX_ACK` that reports success with a caveat, such as `TX_POWER`
+    /// when the SX1302 forwarder lowered the power to one its table has.
+    pub fn warning(&self) -> Option<&str> {
+        self.payload
+            .as_ref()
+            .and_then(|pl| pl.txpk_ack.warn.as_deref())
+            .filter(|w| !w.is_empty())
+    }
+
     pub fn to_proto_tx_ack_status(&self) -> gw::TxAckStatus {
         if let Some(pl) = &self.payload {
             match pl.txpk_ack.error.as_ref() {
@@ -814,6 +822,9 @@ pub struct TxAckPayload {
 pub struct TxPkAck {
     #[serde(default)]
     pub error: String,
+    /// Set instead of `error` when the packet was queued with a caveat.
+    #[serde(default)]
+    pub warn: Option<String>,
 }
 
 mod compact_time_format {
@@ -1507,6 +1518,28 @@ mod test {
     }
 
     #[test]
+    fn tx_ack_warn_is_success() {
+        let header = |token: u16| {
+            let mut b = vec![2];
+            b.extend_from_slice(&token.to_le_bytes());
+            b.push(5);
+            b.extend_from_slice(&[0x00, 0x16, 0xc0, 0x01, 0xf1, 0x56, 0xd7, 0xe5]);
+            b
+        };
+        let mut b = header(7);
+        b.extend_from_slice(br#"{"txpk_ack":{"warn":"TX_POWER","value":14}}"#);
+        let ack = TxAck::from_slice(&b).unwrap();
+        assert_eq!(ack.to_proto_tx_ack_status(), gw::TxAckStatus::Ok);
+        assert_eq!(ack.warning(), Some("TX_POWER"));
+        assert_eq!(ack.random_token, 7);
+
+        // The SX1302 forwarder's TX_ACK on success: the header alone.
+        let ack = TxAck::from_slice(&header(8)).unwrap();
+        assert_eq!(ack.to_proto_tx_ack_status(), gw::TxAckStatus::Ok);
+        assert_eq!(ack.warning(), None);
+    }
+
+    #[test]
     fn test_tx_ack_status_mapping() {
         // No payload = Ok
         let ack = TxAck {
@@ -1523,6 +1556,7 @@ mod test {
             payload: Some(TxAckPayload {
                 txpk_ack: TxPkAck {
                     error: "".to_string(),
+                    warn: None,
                 },
             }),
         };
@@ -1535,6 +1569,7 @@ mod test {
             payload: Some(TxAckPayload {
                 txpk_ack: TxPkAck {
                     error: "NONE".to_string(),
+                    warn: None,
                 },
             }),
         };
@@ -1547,6 +1582,7 @@ mod test {
             payload: Some(TxAckPayload {
                 txpk_ack: TxPkAck {
                     error: "TOO_LATE".to_string(),
+                    warn: None,
                 },
             }),
         };
@@ -1559,6 +1595,7 @@ mod test {
             payload: Some(TxAckPayload {
                 txpk_ack: TxPkAck {
                     error: "UNKNOWN_ERROR".to_string(),
+                    warn: None,
                 },
             }),
         };

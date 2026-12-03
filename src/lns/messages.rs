@@ -350,7 +350,15 @@ pub struct PropDataFrameMessage {
 #[derive(Debug, Serialize)]
 pub struct DnTxedMessage {
     pub msgtype: String,
+    /// The `diid` again, for servers that still read `seqno`.
+    pub seqno: i64,
     pub diid: i64,
+    /// Data rate of the window the backend accepted.
+    #[serde(rename = "DR")]
+    pub dr: i32,
+    /// Frequency of the window the backend accepted, in Hz.
+    #[serde(rename = "Freq")]
+    pub freq: u32,
     #[serde(rename = "DevEui")]
     pub dev_eui: String,
     pub rctx: i64,

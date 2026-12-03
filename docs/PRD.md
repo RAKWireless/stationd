@@ -112,7 +112,7 @@ Global state uses `LazyLock<RwLock<T>>` for read-heavy data (router config, gate
 | LNS-04 | Forward uplinks as `jreq` (Join Request), `updf` (data), or `propdf` (proprietary) based on MHDR. | Done |
 | LNS-05 | Handle `dnmsg` (unicast downlink) for Class A, B, and C with RX1/RX2 windows. | Done |
 | LNS-06 | Handle `dnsched` (scheduled/multicast downlink). | Done |
-| LNS-07 | Send `dntxed` (TX confirmation) after downlink transmission. | Done |
+| LNS-07 | Send `dntxed` only when the backend accepted a window: a Concentratord item acked `OK`, a UDP `TX_ACK` without error, or no `TX_ACK` within 1 s, which is assumed accepted. It reports that window's `DR` and `Freq`, and an `xtime` in the current session, never 0. It reflects enqueue, not air time. Downlinks are handled concurrently; one whose LNS connection has closed is not sent, and its result sends no `dntxed`. | Done |
 | LNS-08 | `timesync` request/response for GPS time offset tracking. stationd sends no `timesync` request and ignores a response apart from its `MuxTime`; no GPS offset is kept. Class B timing goes to the backend as GPS time. | Not implemented |
 | LNS-09 | Perform router discovery via `GET /router-info` with EUI-64 in ID6 format. | Done |
 | LNS-10 | Reconnect automatically on WebSocket disconnect with configurable interval. | Done |
@@ -136,9 +136,9 @@ Global state uses `LazyLock<RwLock<T>>` for read-heavy data (router config, gate
 | BE-C01 | Connect to Concentratord via ZMQ IPC (SUB for events, REQ for commands). | Done |
 | BE-C02 | Fetch gateway ID via `GetGatewayId` command at startup. | Done |
 | BE-C03 | Receive uplink frames, apply CRC filter, forward to LNS. | Done |
-| BE-C04 | Send downlink frames via `SendDownlinkFrame` command with 100ms timeout. | Done |
+| BE-C04 | `SendDownlinkFrame` is sent once, with a 500 ms reply timeout and no resend; a timeout is reported as a failure that may have been queued. The ack's `downlink_id` must match the request's. ZMQ calls run on the blocking pool. | Done |
 | BE-C05 | Push channel configuration via `SetGatewayConfiguration` command. | Done |
-| BE-C06 | Auto-reconnect ZMQ command socket on failure. | Done |
+| BE-C06 | Replace the ZMQ command socket after a timeout or error, before any other command can use it. Commands that are safe to repeat (`GetGatewayId`, `SetGatewayConfiguration`) are tried up to 3 times, 100 ms each. | Done |
 | BE-C07 | Optionally cache the full `rx_info.context` blob on uplink (keyed by `xtime`) and restore it verbatim on the matching downlink; falls back to the 4-byte `count_us` encoding on a miss or when disabled. Enabled via `context_caching = true`. | Done |
 | BE-C08 | Detect Concentratord restarts from event-socket connection events (a disconnect, then a connect) and from counter jumps. The restart that applies stationd's own channel plan switches the session in place; any other restart reconnects to the LNS, which re-applies the plan. | Done |
 
@@ -149,7 +149,7 @@ Global state uses `LazyLock<RwLock<T>>` for read-heavy data (router config, gate
 | BE-S01 | Bind UDP socket and handle Semtech v2 protocol (PUSH_DATA, PULL_DATA, TX_ACK). | Done |
 | BE-S02 | Auto-discover gateway ID from first PULL_DATA packet. | Done |
 | BE-S03 | Parse uplink frames with per-antenna RSSI/SNR, apply CRC filter, forward to LNS. | Done |
-| BE-S04 | Cache downlink frames and match with TX_ACK responses (60s expiry). | Done |
+| BE-S04 | Each `PULL_RESP` attempt has its own token, allocated in sequence. A `TX_ACK` resolves only that attempt, and an error moves on to the next item. A stale, duplicate or foreign `TX_ACK` is ignored and never causes another `PULL_RESP` (a token is reused only after 65,535 later attempts). With no `TX_ACK` within 1 s, the item is assumed accepted, and the forwarder is reported once as not sending `TX_ACK`. | Done |
 | BE-S05 | Support fine timestamp and GPS time fields when available. | Done |
 | BE-S06 | Detect a packet forwarder restart from a jump in `tmst` and reconnect to the LNS to start a new session. | Done |
 
@@ -352,6 +352,8 @@ make package/luci-app-stationd/compile
 | Reset detection | A counter reset is found on the counter path when the counter moves by more than 2 s plus 100 ppm from the time that passed. A reset that happens to land within that (about 1 in 1,000) is missed there; Concentratord restarts are also seen on the event socket. |
 | In-place session switch | A restart within 30 s of applying a channel plan is taken as the one the plan caused and switches the session without reconnecting. With a Concentratord build that doesn't restart to apply a plan, an unrelated restart inside that window is taken for the plan's: the session switches in place, and no reconnect applies the plan again. |
 | Remote event endpoint | With a `tcp://` event endpoint on another host, a network drop looks like a restart and causes an unnecessary reconnect. |
+| TX confirmation | `dntxed` means the backend queued the frame, not that it went on air. Neither backend reports air time or a refusal at transmit time. A UDP forwarder that never sends `TX_ACK` has every downlink assumed accepted; a lost `TX_ACK` looks the same. |
+| LBT/CCA | An LBT refusal at transmit time is only logged by Concentratord and by the packet forwarder, so LBT regions rely on the backend's own LBT configuration. `router_config.nocca` is parsed and ignored. |
 | Self-update | CUPS update payloads are logged and ignored; the binary does not replace itself. The `sig_keys` CRCs are still reported. |
 | CUPS credentials | A CUPS-provided set that parses but can't connect is not rolled back. After 3 attempts in a row fail at TLS or authentication, the log names the restore commands; a server that still offers the set delivers it again. What a power cut during a commit leaves has not been tested on OpenWrt's overlay filesystem. |
 | Single gateway | Each instance serves one gateway; fleet management requires one process per gateway. |

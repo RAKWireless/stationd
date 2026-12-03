@@ -21,7 +21,7 @@ This is a Rust implementation of the [LoRa Basics Station](https://github.com/lo
   - Router discovery (`/router-info`)
   - Uplink forwarding (`jreq`, `updf`, `propdf`)
   - Downlink handling (`dnmsg`, `dnsched`) for Class A, B, and C
-  - Downlink TX confirmation (`dntxed`)
+  - Downlink TX confirmation (`dntxed`) when the backend accepts a window (see [Downlink confirmation and LBT](#downlink-confirmation-and-lbt))
   - Sessions that follow backend restarts, and an `xtime` that never goes back across the
     counter wrap (see [Sessions and xtime](#sessions-and-xtime))
   - Dynamic channel plan configuration via `router_config`
@@ -241,6 +241,14 @@ stationd -c /etc/stationd/stationd.toml
 ```
 
 Environment variables can be substituted in the config file using `${VAR_NAME}` syntax.
+
+### Downlink confirmation and LBT
+
+stationd sends `dntxed` only when the backend accepted one of a downlink's windows, and reports that window's `DR` and `Freq`. For a refused or failed downlink it logs a warning with each window's status, and sends nothing.
+
+- **Accepted means queued, not transmitted.** Concentratord and the packet forwarder accept a frame when they queue it, and only log what happens at transmit time. An LBT/CCA refusal at that point is therefore not seen: in LBT regions, configure LBT in the backend itself. `router_config.nocca` is ignored.
+- **Semtech UDP.** The result comes from the forwarder's `TX_ACK`. A forwarder that sends none within 1 s has the downlink assumed accepted, and is reported once in the log; a lost `TX_ACK` looks the same.
+- **Concentratord.** A downlink is sent once. A reply slower than 500 ms is reported as a failure that may have been queued.
 
 ### Authentication Modes
 

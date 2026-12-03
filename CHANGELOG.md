@@ -12,6 +12,8 @@ All notable changes to this project are documented here.
 - `xtime` keeps counting across the 71.6-minute wrap of the concentrator counter within a session.
 - A Concentratord or packet forwarder restart starts a new session by reconnecting to the LNS; the restart that applies stationd's channel plan switches the session in place.
 - The session tag in `xtime` is never 0.
+- `dntxed` is sent only when the backend accepted a window, and reports that window's `DR` and `Freq`; a refused or failed downlink is logged instead.
+- Downlinks are handled concurrently, so a backend slow to answer no longer holds up the LNS messages behind them.
 
 ### Added
 - CUPS-provided credentials and URIs are applied, committed atomically in `credentials_dir` with the previous generation kept as a backup.
@@ -29,6 +31,15 @@ All notable changes to this project are documented here.
 ### Fixed
 - A `dnmsg` for an uplink of an earlier session is dropped instead of being sent against a restarted counter.
 - `RxDelay` 0 now means 1 s, as in LoRaWAN; a missing `RxDelay` is 1 s with a warning.
+- On Semtech UDP, the downlink result comes from the forwarder's `TX_ACK` instead of an immediate made-up success; with no `TX_ACK` within 1 s the downlink is assumed accepted.
+- A stale or duplicate `TX_ACK` no longer triggers another `PULL_RESP`, and `dnsched` entries no longer share a `TX_ACK` token.
+- A `TX_ACK` from another gateway is ignored.
+- A slow Concentratord reply no longer causes the same downlink to be sent again; it is reported as a failure that may have been queued.
+- A Concentratord ack for a different `downlink_id` is treated as a failure.
+- A `dntxed` for a Class B or immediate Class C downlink no longer carries `xtime` 0, which reset The Things Stack's session for later downlinks.
+- A failed or malformed `dnsched` entry no longer stops the rest of the schedule.
+- A downlink whose LNS connection has closed is no longer sent, and its result never reaches a later connection.
+- ZMQ calls on the Concentratord command path no longer block async worker threads.
 
 ## [0.4.0] — 2026-12-02
 

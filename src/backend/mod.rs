@@ -16,6 +16,27 @@ pub mod semtech_udp;
 
 static BACKEND: OnceCell<Box<dyn Backend + Sync + Send>> = OnceCell::const_new();
 
+/// A command went out but no reply came in time, so the backend may still have acted on
+/// it: for a downlink, queued the frame. Callers that must stay on the safe side treat
+/// every failed send as "may have been queued"; this names the case in logs and tests.
+#[derive(Debug)]
+pub struct ReplyTimeout {
+    pub command: &'static str,
+    pub waited: Duration,
+}
+
+impl std::fmt::Display for ReplyTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "no reply to {} within {:?}; it may have been queued",
+            self.command, self.waited
+        )
+    }
+}
+
+impl std::error::Error for ReplyTimeout {}
+
 #[async_trait]
 pub trait Backend {
     async fn get_gateway_id(&self) -> Result<String>;

@@ -241,11 +241,11 @@ The three public free functions (`get_gateway_id`, `send_downlink_frame`, `send_
 
 Implements the `Backend` trait over ChirpStack Concentratord's ZMQ IPC API.
 
-**Initialization**: connects a `SUB` socket to the event URL (uplinks, stats) and a `REQ` socket to the command URL (gateway ID, downlinks, configuration). The gateway ID is fetched synchronously during `new()`.
+**Initialization**: on the blocking pool, connects a `SUB` socket to the event URL (uplinks, stats) and a `REQ` socket to the command URL (gateway ID, downlinks, configuration), and reads the gateway ID.
 
 **Event loop**: runs in a `spawn_blocking` task because `zmq::Socket::recv_bytes` is a blocking call. It receives raw bytes, decodes them as a `gw::Event` protobuf, applies the CRC filter from configuration, and calls `lns::send_uplink()` for accepted frames.
 
-**Command socket**: wrapped in a `Mutex<zmq::Socket>` so it can be called from multiple async contexts safely. Each call locks, sends a command protobuf, polls for a reply with a 100 ms timeout, and decodes the response. On timeout or decode failure the socket is recreated to recover from a stuck state.
+**Command socket** (`CommandSocket`): a `REQ` socket behind a `std::sync::Mutex`, used only from `spawn_blocking` closures (`Backend::request`). `exchange` sends one command and polls for its reply. On a timeout or error it replaces the socket before releasing the lock, since a `REQ` socket that missed its reply can't send again; linger is 0, so a request left unsent is dropped, never delivered late. `SendDownlinkFrame` gets one exchange with a 500 ms timeout and is never resent, because Concentratord may already have queued the frame; a timeout returns `backend::ReplyTimeout` ("may have been queued"). Other commands get up to 3 exchanges of 100 ms. An ack must answer the requested `downlink_id` (`check_ack_matches`).
 
 **Pattern — async/blocking bridge**:
 ```rust
@@ -261,9 +261,11 @@ Implements the `Backend` trait over the Semtech UDP v2 packet forwarder protocol
 
 - `gateway_id`: populated on first `PULL_DATA` (packet type `0x02`), which carries the 8-byte hardware EUI.
 - `pull_addr`: the `SocketAddr` of the last `PULL_DATA` sender — downlinks are sent back to this address.
-- `downlink_cache`: `RwLock<HashMap<u16, DownlinkCache>>` keyed by a random token. Entries expire after 60 seconds.
+- `pending`: the `PULL_RESP`s waiting for a `TX_ACK`, by token (`PendingTable`), behind a `std::sync::Mutex` that is never held across an `.await`.
 
-**Downlink caching**: When the LNS sends a `dnmsg`, the backend immediately returns a synthetic ACK to avoid blocking the LNS while waiting for the hardware TX result. The actual `PULL_RESP` is sent to the packet forwarder, and when a `TX_ACK` arrives (type `0x05`) the cache is looked up to find the original `DownlinkFrame` and complete the confirmation loop. If the hardware reports an error, the next item in the `DownlinkFrame::items` list is tried.
+**Downlinks**: `send_downlink_frame` tries the frame's items in order. Each attempt takes the next free token (`PendingTable::begin`, sequential, skipping pending ones), registers a one-shot waiter, sends the `PULL_RESP` and waits up to 1 s (`TX_ACK_TIMEOUT`). A `TX_ACK` error moves on to the next item; success, or no `TX_ACK` at all (assumed accepted, warned once per forwarder), stops. A `PendingGuard` forgets the token on every way out, cancellation included. The result has one status per item, untried ones `IGNORED`.
+
+**`TX_ACK`** (type `0x05`): `handle_tx_ack` checks the gateway ID, logs a `warn` (success with a caveat), and resolves the waiter holding that token, if any. It has no way to send a `PULL_RESP`, so a stale, duplicate or foreign `TX_ACK` can't cause a transmission.
 
 **CRC filtering**: applied per-packet based on the `stat` field of each `RxPk`. Frames with unwanted CRC status are silently dropped before conversion.
 
@@ -315,7 +317,7 @@ Manages a single WebSocket session lifetime.
 | `msgtype` | Handler |
 |---|---|
 | `router_config` | Store DR table, send `GatewayConfiguration` to backend |
-| `dnmsg` | `downlink::handle_dnmsg()`, with the session in force when it is handled (`session::current()`) |
+| `dnmsg` | `downlink::handle_dnmsg()`, in a task of its own, with this connection's `Conn` |
 | `dnsched` | `downlink::handle_dnsched()`, likewise |
 | `timesync` | Keep its `MuxTime`, log at debug; nothing else (no GPS offset is kept) |
 | `error` | Log at WARN level |
@@ -323,6 +325,8 @@ Manages a single WebSocket session lifetime.
 **Write task**: a separate Tokio task drains the `WS_SENDER` channel and writes messages to the socket. Decoupling reads from writes prevents a slow write from blocking uplink handling.
 
 **TLS**: `run()` takes the rustls configuration the connection loop built, the same one discovery used.
+
+**Downlink tasks**: each `dnmsg` and `dnsched` is handled in its own task, so a backend slow to answer (a UDP forwarder that never sends `TX_ACK`) can't hold up the messages behind it. The task carries the connection it came in on (`downlink::Conn`: this connection's writer channel and an `open` flag). `run` closes it on every way out, so a task never sends a frame, or a `dntxed`, for a connection that has gone.
 
 **Reconnect requests**: the read loop selects on the next message and on the reconnect waiter. When the waiter fires, the writer task sends a Close frame with code 1000, `run()` returns `Ok`, and the connection loop reconnects with the credentials then in effect.
 
@@ -391,9 +395,11 @@ Converts BasicStation `dnmsg`/`dnsched` JSON to `gw::DownlinkFrame` protobuf and
 
 **Class A** generates two `DownlinkFrameItem` entries (RX1 and RX2). The `context` field is extracted from the low 32 bits of `xtime` and passed to the backend so the hardware can compute the precise transmit timestamp. `RxDelay` 0 or absent means 1 s (`rx_delay_secs`); absent is warned about.
 
-**`handle_dnsched()`** handles multicast scheduling. Each entry in the schedule array becomes its own `DownlinkFrame` sent to the backend.
+**One path to the backend**: each builder returns a `PlannedDownlink`: the frame, one `Window` (kind, DR, frequency) per item, and the session of the xtime it is timed from, if any. `transmit` is the only call to `backend::send_downlink_frame`. It first returns `Skipped` if the connection has closed, or if the session changed while the downlink waited; otherwise it sends once and classifies the result as `Sent { index }`, `Refused`, `Failed` or `Empty`.
 
-**Return path**: after sending, a `DnTxedMessage` is queued via `lns::send_ws_message()` regardless of success or failure, carrying a `diid` (downlink interaction ID) that the LNS uses to correlate the confirmation.
+**`dntxed`**: only on `Sent`, for `windows[index]`, with that window's `DR` and `Freq`, `seqno` = `diid`, and `dntxed_xtime`: the dnmsg's xtime when it is in the current session, otherwise the current tag with `session::now()`'s counter estimate (or 0). Every other outcome logs one warning naming the `diid`, the DevEUI and each window's status, plus a hint on `GPS_UNLOCKED`.
+
+**`handle_dnsched()`** sends each entry as a one-item downlink through the same `transmit`, in order. An entry that can't be built, or isn't accepted, is logged and the rest are still sent. Scheduled downlinks never get a `dntxed`.
 
 ### src/lns/router\_config.rs
 
@@ -513,7 +519,7 @@ It publishes:
 Commands handled:
 - `GetGatewayIdRequest` → responds with the configured `gateway_id`.
 - `SetGatewayConfiguration` → logs the channel plan, responds with success.
-- `SendDownlinkFrame` → logs the downlink, responds with a success `DownlinkTxAck`.
+- `SendDownlinkFrame` → logs the downlink, responds with a `DownlinkTxAck` whose statuses follow `[downlink] ack_statuses`, after `response_delay_ms`.
 
 Run it alongside `stationd` for end-to-end testing:
 ```sh

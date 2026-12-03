@@ -1,17 +1,248 @@
+use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
 use anyhow::Result;
 use chirpstack_api::{gw, pbjson_types};
 use log::{debug, error, info, warn};
+use tokio::sync::mpsc;
 
-use super::messages::{DnTxedMessage, DownlinkMessage, DownlinkSchedule};
+use super::messages::{DnTxedMessage, DownlinkMessage, DownlinkSchedule, ScheduleEntry};
 use super::router_config::RouterConfigState;
+use super::session;
 
-/// Process a dnmsg from the LNS.
-/// Returns a dntxed JSON string on success.
-pub async fn handle_dnmsg(
-    msg: &DownlinkMessage,
-    rc: &RouterConfigState,
-    session: u8,
-) -> Result<Option<String>> {
+/// What a transmit window is, for the LNS and for log lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WindowKind {
+    Rx1,
+    Rx2,
+    ClassB,
+    /// A Class C downlink with no xtime, sent at once on RX2's parameters.
+    ClassCImmediate,
+    /// A `dnsched` entry.
+    Scheduled,
+}
+
+impl fmt::Display for WindowKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            WindowKind::Rx1 => "RX1",
+            WindowKind::Rx2 => "RX2",
+            WindowKind::ClassB => "Class B",
+            WindowKind::ClassCImmediate => "Class C",
+            WindowKind::Scheduled => "scheduled",
+        })
+    }
+}
+
+/// One transmit window of a downlink. `PlannedDownlink::windows[i]` describes
+/// `frame.items[i]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Window {
+    pub(crate) kind: WindowKind,
+    pub(crate) dr: i32,
+    pub(crate) freq: u32,
+}
+
+impl fmt::Display for Window {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {} DR{}", self.kind, self.freq, self.dr)
+    }
+}
+
+/// A downlink ready for the backend, with what each of its items means to the LNS.
+#[derive(Debug, Clone)]
+pub(crate) struct PlannedDownlink {
+    pub(crate) frame: gw::DownlinkFrame,
+    /// One per item of `frame`, in the same order.
+    pub(crate) windows: Vec<Window>,
+    /// The session of the xtime the downlink is timed from (Class A, Class C with an
+    /// xtime). None when its timing doesn't depend on the counter base: Class B, Class C
+    /// without an xtime, and `dnsched` entries.
+    pub(crate) session: Option<u8>,
+}
+
+/// The LNS connection a downlink came in on. Downlinks are handled in tasks of their own,
+/// which can outlive the connection; its `run` closes this on every way out, so a task
+/// never sends a frame, or a `dntxed`, for a connection that has gone.
+#[derive(Clone)]
+pub(crate) struct Conn {
+    tx: mpsc::UnboundedSender<String>,
+    open: Arc<AtomicBool>,
+}
+
+impl Conn {
+    pub(crate) fn new(tx: mpsc::UnboundedSender<String>) -> Self {
+        Conn {
+            tx,
+            open: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
+        self.open.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn close(&self) {
+        self.open.store(false, Ordering::Release);
+    }
+
+    /// Queues a message on this connection. False, and the message dropped, if the
+    /// connection has closed. The channel belongs to this connection alone, so a message
+    /// can never reach a later one.
+    pub(crate) fn send(&self, msg: String) -> bool {
+        self.is_open() && self.tx.send(msg).is_ok()
+    }
+}
+
+/// What happened to a planned downlink.
+#[derive(Debug)]
+pub(crate) enum TxOutcome {
+    /// The backend accepted `windows[index]`.
+    Sent { index: usize, ack: gw::DownlinkTxAck },
+    /// The backend answered, and accepted no window.
+    Refused { ack: gw::DownlinkTxAck },
+    /// No usable answer. The backend may still have queued the frame, for example when
+    /// its reply came too late (`backend::ReplyTimeout`).
+    Failed(anyhow::Error),
+    /// Nothing to send: no window could be built.
+    Empty,
+    /// Not sent, and nothing was asked of the backend: the connection closed, or the
+    /// session changed.
+    Skipped(&'static str),
+}
+
+/// Sends one planned downlink and classifies the result. Every downlink frame, `dnmsg` or
+/// `dnsched` entry, reaches the backend through here, at most once.
+pub(crate) async fn transmit(planned: &PlannedDownlink, conn: &Conn) -> TxOutcome {
+    let diid = planned.frame.downlink_id;
+    if !conn.is_open() {
+        info!("LNS connection closed, downlink not sent, diid: {}", diid);
+        return TxOutcome::Skipped("LNS connection closed");
+    }
+    // A downlink timed from an xtime is only valid on that xtime's counter base. The
+    // backend may have restarted while this one waited its turn.
+    if let Some(planned_session) = planned.session {
+        let current = session::current();
+        if planned_session != current {
+            error!(
+                "Dropping downlink, the session changed before it was sent, diid: {}, xtime session: {}, current session: {}",
+                diid, planned_session, current
+            );
+            return TxOutcome::Skipped("session changed");
+        }
+    }
+    if planned.frame.items.is_empty() {
+        return TxOutcome::Empty;
+    }
+    match crate::backend::send_downlink_frame(planned.frame.clone()).await {
+        Err(e) => TxOutcome::Failed(e),
+        Ok(ack) => match accepted_window(&ack, planned.frame.items.len()) {
+            Some(index) => TxOutcome::Sent { index, ack },
+            None => TxOutcome::Refused { ack },
+        },
+    }
+}
+
+/// The item the backend accepted: the first with status OK. A status beyond the frame's
+/// items answers nothing that was sent, so it doesn't count.
+fn accepted_window(ack: &gw::DownlinkTxAck, n_items: usize) -> Option<usize> {
+    ack.items
+        .iter()
+        .take(n_items)
+        .position(|item| item.status() == gw::TxAckStatus::Ok)
+}
+
+/// The xtime a `dntxed` reports. An LNS may take the session from it (The Things Stack
+/// sets its session ID from every `dntxed`), so it is always in the current session, and
+/// never 0 on a connection. It is the dnmsg's own xtime when that is in the current
+/// session. Otherwise (Class B, Class C without an xtime, or a session that changed while
+/// the frame was in flight) it carries the current tag with an estimate of the counter
+/// now, both read together so that they share a base, or with 0 before the session's
+/// first uplink. The estimate labels the message; it is not the transmit time.
+fn dntxed_xtime(echoed: Option<i64>) -> i64 {
+    let (tag, counter) = session::now();
+    match echoed {
+        Some(xtime) if ((xtime >> 48) & 0xFF) as u8 == tag => xtime,
+        _ => super::compose_xtime(tag, counter.unwrap_or(0)),
+    }
+}
+
+/// The `dntxed` for a downlink sent in window `w`.
+fn dntxed_json(msg: &DownlinkMessage, diid: i64, dev_eui: &str, w: &Window) -> Result<String> {
+    let dntxed = DnTxedMessage {
+        msgtype: "dntxed".to_string(),
+        seqno: diid,
+        diid,
+        dr: w.dr,
+        freq: w.freq,
+        dev_eui: dev_eui.to_string(),
+        rctx: msg.rctx.unwrap_or(0),
+        xtime: dntxed_xtime(msg.xtime),
+        txtime: 0.0,
+        gpstime: msg.gpstime.unwrap_or(0),
+    };
+    Ok(serde_json::to_string(&dntxed)?)
+}
+
+/// Each window with the backend's status for it, for a log line.
+fn describe_windows(windows: &[Window], ack: Option<&gw::DownlinkTxAck>) -> String {
+    let parts: Vec<String> = windows
+        .iter()
+        .enumerate()
+        .map(|(i, w)| match ack {
+            Some(ack) => match ack.items.get(i) {
+                Some(item) => format!("{}: {}", w, item.status().as_str_name()),
+                None => format!("{}: no status", w),
+            },
+            None => w.to_string(),
+        })
+        .collect();
+    format!("[{}]", parts.join(", "))
+}
+
+/// Says why a downlink got no `dntxed`.
+fn log_not_sent(
+    diid: i64,
+    dev_eui: &str,
+    windows: &[Window],
+    ack: Option<&gw::DownlinkTxAck>,
+    err: Option<&anyhow::Error>,
+) {
+    let windows_text = describe_windows(windows, ack);
+    match (err, windows.is_empty()) {
+        (Some(e), _) => warn!(
+            "Downlink not sent, diid: {}, DevEui: {}, windows: {}, backend error: {:#}",
+            diid, dev_eui, windows_text, e
+        ),
+        (None, true) => warn!(
+            "Downlink not sent, diid: {}, DevEui: {}, windows: [], no window could be built",
+            diid, dev_eui
+        ),
+        (None, false) => warn!(
+            "Downlink not sent, diid: {}, DevEui: {}, windows: {}",
+            diid, dev_eui, windows_text
+        ),
+    }
+    if ack.is_some_and(|ack| {
+        ack.items
+            .iter()
+            .any(|item| item.status() == gw::TxAckStatus::GpsUnlocked)
+    }) {
+        warn!(
+            "Downlink not sent, diid: {}: the backend reports no GPS lock; GPS-timed downlinks need one",
+            diid
+        );
+    }
+}
+
+/// Handles a `dnmsg` from the LNS: sends it to the backend, and a `dntxed` on `conn` if
+/// the backend accepted one of its windows.
+pub(crate) async fn handle_dnmsg(
+    msg: DownlinkMessage,
+    rc: RouterConfigState,
+    conn: Conn,
+) -> Result<()> {
     let dc = msg.dc.unwrap_or(0);
     let diid = msg.diid.unwrap_or(0);
     let dev_eui = msg.dev_eui.clone().unwrap_or_default();
@@ -30,59 +261,73 @@ pub async fn handle_dnmsg(
     // After a backend restart the counter started over, so the same value would be a
     // different moment, or one long past: drop it, as Basic Station does, rather than
     // transmit at the wrong time. No backend command and no dntxed follow.
-    if let Some(xtime_session) = stale_session(msg, session) {
+    let session = session::current();
+    if let Some(xtime_session) = stale_session(&msg, session) {
         error!(
             "Dropping dnmsg from an earlier session, diid: {}, DevEui: {}, xtime session: {}, current session: {}",
             diid, dev_eui, xtime_session, session
         );
-        return Ok(None);
+        return Ok(());
     }
 
-    let downlink_frame = match dc {
+    let planned = match dc {
         // Class A
-        0 => build_class_a_downlink(msg, rc, &phy_payload)?,
+        0 => build_class_a_downlink(&msg, &rc, &phy_payload)?,
         // Class B
-        1 => build_class_b_downlink(msg, rc, &phy_payload)?,
+        1 => build_class_b_downlink(&msg, &rc, &phy_payload)?,
         // Class C
-        2 => build_class_c_downlink(msg, rc, &phy_payload)?,
+        2 => build_class_c_downlink(&msg, &rc, &phy_payload)?,
         _ => {
             warn!("Unknown downlink class: {}", dc);
-            return Ok(None);
+            return Ok(());
         }
     };
 
-    let _tx_ack = crate::backend::send_downlink_frame(downlink_frame).await?;
-
-    // Build dntxed confirmation.
-    let xtime = msg.xtime.unwrap_or(0);
-    let rctx = msg.rctx.unwrap_or(0);
-    let gpstime = msg.gpstime.unwrap_or(0);
-
-    let dntxed = DnTxedMessage {
-        msgtype: "dntxed".to_string(),
-        diid,
-        dev_eui,
-        rctx,
-        xtime,
-        txtime: 0.0,
-        gpstime,
-    };
-
-    Ok(Some(serde_json::to_string(&dntxed)?))
+    match transmit(&planned, &conn).await {
+        TxOutcome::Sent { index, ack } => {
+            let window = planned.windows[index];
+            let dntxed = dntxed_json(&msg, diid, &dev_eui, &window)?;
+            if conn.send(dntxed) {
+                debug!(
+                    "Sending dntxed, diid: {}, windows: {}",
+                    diid,
+                    describe_windows(&planned.windows, Some(&ack))
+                );
+            } else {
+                info!(
+                    "LNS connection closed before the result; no dntxed for diid {}",
+                    diid
+                );
+            }
+        }
+        TxOutcome::Refused { ack } => {
+            log_not_sent(diid, &dev_eui, &planned.windows, Some(&ack), None)
+        }
+        TxOutcome::Failed(e) => log_not_sent(diid, &dev_eui, &planned.windows, None, Some(&e)),
+        TxOutcome::Empty => log_not_sent(diid, &dev_eui, &planned.windows, None, None),
+        // Already logged by `transmit`.
+        TxOutcome::Skipped(reason) => debug!("No dntxed for diid {}: {}", diid, reason),
+    }
+    Ok(())
 }
 
 /// The session of a `dnmsg`'s xtime, if the dnmsg is timed from it (Class A, or Class C
 /// with an xtime) and that session isn't `current`. Mesh-synthetic xtimes carry the tag in
 /// the same bits, so they follow the same rule.
 fn stale_session(msg: &DownlinkMessage, current: u8) -> Option<u8> {
+    let tag = timed_session(msg)?;
+    (tag != current).then_some(tag)
+}
+
+/// The session of the xtime a `dnmsg` is timed from: Class A, or Class C with an xtime.
+fn timed_session(msg: &DownlinkMessage) -> Option<u8> {
     let timed_by_xtime = match msg.dc.unwrap_or(0) {
         0 => true,
         2 => msg.xtime.is_some(),
         _ => false,
     };
     let xtime = msg.xtime?;
-    let tag = ((xtime >> 48) & 0xFF) as u8;
-    (timed_by_xtime && tag != current).then_some(tag)
+    timed_by_xtime.then_some(((xtime >> 48) & 0xFF) as u8)
 }
 
 /// The RX1 delay in seconds, and whether `RxDelay` was missing. LoRaWAN has no 0 s delay:
@@ -106,74 +351,113 @@ fn rx_delay_of(msg: &DownlinkMessage) -> u32 {
     secs
 }
 
-/// Process a dnsched from the LNS (multicast/beacon schedule).
-pub async fn handle_dnsched(
-    msg: &DownlinkSchedule,
-    rc: &RouterConfigState,
-    _session: u8,
-) -> Result<()> {
-    for entry in &msg.schedule {
-        let pdu = match &entry.pdu {
-            Some(p) => hex::decode(p)?,
-            None => continue,
+/// Handles a `dnsched` from the LNS (multicast and beacon schedules). Each entry is sent on
+/// its own, in order; one that can't be built or isn't accepted is logged, and the rest
+/// are still sent. Scheduled downlinks have no DevEUI, so they never get a `dntxed`.
+pub(crate) async fn handle_dnsched(msg: DownlinkSchedule, rc: RouterConfigState, conn: Conn) {
+    for (index, entry) in msg.schedule.iter().enumerate() {
+        let planned = match build_scheduled_downlink(entry, &rc) {
+            Ok(planned) => planned,
+            Err(e) => {
+                warn!("dnsched entry {} skipped: {:#}", index, e);
+                continue;
+            }
         };
         let dr = entry.dr.unwrap_or(0);
         let freq = entry.freq.unwrap_or(0);
         let gpstime = entry.gpstime.unwrap_or(0);
 
-        let (sf, bw_hz) = rc
-            .dr_to_sf_bw(dr)
-            .ok_or_else(|| anyhow!("Unknown DR: {}", dr))?;
-
-        let mut items = Vec::new();
-
-        if sf > 0 {
-            // LoRa
-            items.push(gw::DownlinkFrameItem {
-                phy_payload: pdu,
-                tx_info: Some(gw::DownlinkTxInfo {
-                    frequency: freq,
-                    power: 0,
-                    modulation: Some(gw::Modulation {
-                        parameters: Some(gw::modulation::Parameters::Lora(
-                            gw::LoraModulationInfo {
-                                bandwidth: bw_hz,
-                                spreading_factor: sf,
-                                code_rate: gw::CodeRate::Cr45.into(),
-                                polarization_inversion: true,
-                                ..Default::default()
-                            },
-                        )),
-                    }),
-                    timing: Some(gw::Timing {
-                        parameters: Some(gw::timing::Parameters::GpsEpoch(
-                            gw::GpsEpochTimingInfo {
-                                time_since_gps_epoch: Some(pbjson_types::Duration {
-                                    seconds: gpstime / 1_000_000,
-                                    nanos: ((gpstime % 1_000_000) * 1000) as i32,
-                                }),
-                            },
-                        )),
-                    }),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            });
-        }
-
-        if !items.is_empty() {
-            let dl = gw::DownlinkFrame {
-                downlink_id: 0,
-                items,
-                ..Default::default()
-            };
-
-            debug!("Sending scheduled downlink, freq: {}, DR: {}", freq, dr);
-            crate::backend::send_downlink_frame(dl).await?;
+        debug!("Sending scheduled downlink, freq: {}, DR: {}", freq, dr);
+        match transmit(&planned, &conn).await {
+            TxOutcome::Sent { .. } => {
+                debug!("dnsched entry {} accepted, Freq: {}, DR: {}", index, freq, dr)
+            }
+            TxOutcome::Refused { ack } => warn!(
+                "dnsched entry not sent, Freq: {}, DR: {}, gpstime: {}, status: {}",
+                freq,
+                dr,
+                gpstime,
+                ack.items
+                    .first()
+                    .map_or("none", |item| item.status().as_str_name())
+            ),
+            TxOutcome::Failed(e) => warn!(
+                "dnsched entry not sent, Freq: {}, DR: {}, gpstime: {}, error: {:#}",
+                freq, dr, gpstime, e
+            ),
+            TxOutcome::Empty => warn!(
+                "dnsched entry not sent, Freq: {}, DR: {}, gpstime: {}, nothing to send",
+                freq, dr, gpstime
+            ),
+            // The connection or the session is gone, and with it the rest of the schedule.
+            TxOutcome::Skipped(reason) => {
+                debug!("dnsched stopped at entry {}: {}", index, reason);
+                break;
+            }
         }
     }
+}
 
-    Ok(())
+/// One `dnsched` entry as a one-item downlink, timed by GPS time.
+fn build_scheduled_downlink(entry: &ScheduleEntry, rc: &RouterConfigState) -> Result<PlannedDownlink> {
+    let pdu = entry.pdu.as_ref().ok_or_else(|| anyhow!("no pdu"))?;
+    let pdu = hex::decode(pdu).map_err(|e| anyhow!("bad pdu: {}", e))?;
+    let dr = entry.dr.unwrap_or(0);
+    let freq = entry.freq.unwrap_or(0);
+    let gpstime = entry.gpstime.unwrap_or(0);
+
+    let (sf, bw_hz) = rc
+        .dr_to_sf_bw(dr)
+        .ok_or_else(|| anyhow!("unknown DR: {}", dr))?;
+    if sf == 0 {
+        return Err(anyhow!("DR {} is FSK, which scheduled downlinks don't support", dr));
+    }
+
+    let item = gw::DownlinkFrameItem {
+        phy_payload: pdu,
+        tx_info: Some(gw::DownlinkTxInfo {
+            frequency: freq,
+            power: 0,
+            modulation: Some(gw::Modulation {
+                parameters: Some(gw::modulation::Parameters::Lora(gw::LoraModulationInfo {
+                    bandwidth: bw_hz,
+                    spreading_factor: sf,
+                    code_rate: gw::CodeRate::Cr45.into(),
+                    polarization_inversion: true,
+                    ..Default::default()
+                })),
+            }),
+            timing: Some(gps_timing(gpstime)),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    Ok(PlannedDownlink {
+        frame: gw::DownlinkFrame {
+            downlink_id: 0,
+            items: vec![item],
+            ..Default::default()
+        },
+        windows: vec![Window {
+            kind: WindowKind::Scheduled,
+            dr,
+            freq,
+        }],
+        session: None,
+    })
+}
+
+/// Timing at a GPS time given in microseconds.
+fn gps_timing(gpstime: i64) -> gw::Timing {
+    gw::Timing {
+        parameters: Some(gw::timing::Parameters::GpsEpoch(gw::GpsEpochTimingInfo {
+            time_since_gps_epoch: Some(pbjson_types::Duration {
+                seconds: gpstime / 1_000_000,
+                nanos: ((gpstime % 1_000_000) * 1000) as i32,
+            }),
+        })),
+    }
 }
 
 /// ChirpStack Gateway Mesh tags relayed uplinks with `[1,2,3] + relay_id(4) + uplink_id(2)`.
@@ -276,7 +560,7 @@ fn build_class_a_downlink(
     msg: &DownlinkMessage,
     rc: &RouterConfigState,
     phy_payload: &[u8],
-) -> Result<gw::DownlinkFrame> {
+) -> Result<PlannedDownlink> {
     let rx_delay = rx_delay_of(msg);
 
     // Extract concentrator counter from xtime (bits 47-0 contain count_us).
@@ -298,10 +582,12 @@ fn build_class_a_downlink(
     let rx1_delay = rx_delay as i64 + resolved.offset_secs;
 
     let mut items = Vec::new();
+    let mut windows = Vec::new();
 
     // RX1 window.
     if let (Some(rx1_dr), Some(rx1_freq)) = (msg.rx1_dr, msg.rx1_freq)
         && let Some((sf, bw_hz)) = rc.dr_to_sf_bw(rx1_dr) {
+            windows.push(Window { kind: WindowKind::Rx1, dr: rx1_dr, freq: rx1_freq });
             items.push(build_downlink_item(
                 phy_payload,
                 rx1_freq,
@@ -323,6 +609,7 @@ fn build_class_a_downlink(
     // RX2 window.
     if let (Some(rx2_dr), Some(rx2_freq)) = (msg.rx2_dr, msg.rx2_freq)
         && let Some((sf, bw_hz)) = rc.dr_to_sf_bw(rx2_dr) {
+            windows.push(Window { kind: WindowKind::Rx2, dr: rx2_dr, freq: rx2_freq });
             items.push(build_downlink_item(
                 phy_payload,
                 rx2_freq,
@@ -341,10 +628,14 @@ fn build_class_a_downlink(
             ));
         }
 
-    Ok(gw::DownlinkFrame {
-        downlink_id: msg.diid.unwrap_or(0) as u32,
-        items,
-        ..Default::default()
+    Ok(PlannedDownlink {
+        frame: gw::DownlinkFrame {
+            downlink_id: msg.diid.unwrap_or(0) as u32,
+            items,
+            ..Default::default()
+        },
+        windows,
+        session: timed_session(msg),
     })
 }
 
@@ -352,7 +643,7 @@ fn build_class_b_downlink(
     msg: &DownlinkMessage,
     rc: &RouterConfigState,
     phy_payload: &[u8],
-) -> Result<gw::DownlinkFrame> {
+) -> Result<PlannedDownlink> {
     let dr = msg.dr.unwrap_or(0);
     let freq = msg.freq.unwrap_or(0);
     let gpstime = msg.gpstime.unwrap_or(0);
@@ -377,25 +668,24 @@ fn build_class_b_downlink(
                     },
                 )),
             }),
-            timing: Some(gw::Timing {
-                parameters: Some(gw::timing::Parameters::GpsEpoch(
-                    gw::GpsEpochTimingInfo {
-                        time_since_gps_epoch: Some(pbjson_types::Duration {
-                            seconds: gpstime / 1_000_000,
-                            nanos: ((gpstime % 1_000_000) * 1000) as i32,
-                        }),
-                    },
-                )),
-            }),
+            timing: Some(gps_timing(gpstime)),
             ..Default::default()
         }),
         ..Default::default()
     }];
 
-    Ok(gw::DownlinkFrame {
-        downlink_id: msg.diid.unwrap_or(0) as u32,
-        items,
-        ..Default::default()
+    Ok(PlannedDownlink {
+        frame: gw::DownlinkFrame {
+            downlink_id: msg.diid.unwrap_or(0) as u32,
+            items,
+            ..Default::default()
+        },
+        windows: vec![Window {
+            kind: WindowKind::ClassB,
+            dr,
+            freq,
+        }],
+        session: None,
     })
 }
 
@@ -403,8 +693,9 @@ fn build_class_c_downlink(
     msg: &DownlinkMessage,
     rc: &RouterConfigState,
     phy_payload: &[u8],
-) -> Result<gw::DownlinkFrame> {
+) -> Result<PlannedDownlink> {
     let mut items = Vec::new();
+    let mut windows = Vec::new();
 
     // If xtime is present, this is a Class C response to an uplink (schedule like Class A).
     if let Some(xtime) = msg.xtime {
@@ -424,6 +715,7 @@ fn build_class_c_downlink(
         // RX1 window.
         if let (Some(rx1_dr), Some(rx1_freq)) = (msg.rx1_dr, msg.rx1_freq)
             && let Some((sf, bw_hz)) = rc.dr_to_sf_bw(rx1_dr) {
+                windows.push(Window { kind: WindowKind::Rx1, dr: rx1_dr, freq: rx1_freq });
                 items.push(build_downlink_item(
                     phy_payload,
                     rx1_freq,
@@ -445,6 +737,7 @@ fn build_class_c_downlink(
         // RX2 window.
         if let (Some(rx2_dr), Some(rx2_freq)) = (msg.rx2_dr, msg.rx2_freq)
             && let Some((sf, bw_hz)) = rc.dr_to_sf_bw(rx2_dr) {
+                windows.push(Window { kind: WindowKind::Rx2, dr: rx2_dr, freq: rx2_freq });
                 items.push(build_downlink_item(
                     phy_payload,
                     rx2_freq,
@@ -466,6 +759,11 @@ fn build_class_c_downlink(
         // Unsolicited Class C: immediate transmission on RX2.
         if let (Some(rx2_dr), Some(rx2_freq)) = (msg.rx2_dr, msg.rx2_freq)
             && let Some((sf, bw_hz)) = rc.dr_to_sf_bw(rx2_dr) {
+                windows.push(Window {
+                    kind: WindowKind::ClassCImmediate,
+                    dr: rx2_dr,
+                    freq: rx2_freq,
+                });
                 items.push(gw::DownlinkFrameItem {
                     phy_payload: phy_payload.to_vec(),
                     tx_info: Some(gw::DownlinkTxInfo {
@@ -494,10 +792,14 @@ fn build_class_c_downlink(
             }
     }
 
-    Ok(gw::DownlinkFrame {
-        downlink_id: msg.diid.unwrap_or(0) as u32,
-        items,
-        ..Default::default()
+    Ok(PlannedDownlink {
+        frame: gw::DownlinkFrame {
+            downlink_id: msg.diid.unwrap_or(0) as u32,
+            items,
+            ..Default::default()
+        },
+        windows,
+        session: timed_session(msg),
     })
 }
 
@@ -575,6 +877,206 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // The decision point: windows, the accepted one, dntxed
+    // -----------------------------------------------------------------------
+
+    fn ack_of(statuses: &[gw::TxAckStatus]) -> gw::DownlinkTxAck {
+        gw::DownlinkTxAck {
+            items: statuses
+                .iter()
+                .map(|s| gw::DownlinkTxAckItem { status: (*s).into() })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    /// Runs `f` on a runtime of its own, so that a test can hold a std lock around it.
+    fn block_on<F: std::future::Future>(f: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(f)
+    }
+
+    fn open_conn() -> (Conn, mpsc::UnboundedReceiver<String>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (Conn::new(tx), rx)
+    }
+
+    #[test]
+    fn accepted_window_is_first_ok() {
+        use gw::TxAckStatus::*;
+        assert_eq!(accepted_window(&ack_of(&[Ok, Ignored]), 2), Some(0));
+        assert_eq!(accepted_window(&ack_of(&[TooLate, Ok]), 2), Some(1));
+        assert_eq!(accepted_window(&ack_of(&[TooLate, Ok, Ok]), 3), Some(1));
+    }
+
+    #[test]
+    fn accepted_window_none_without_ok() {
+        use gw::TxAckStatus::*;
+        assert_eq!(accepted_window(&ack_of(&[TooLate, CollisionPacket]), 2), None);
+        assert_eq!(accepted_window(&ack_of(&[GpsUnlocked]), 1), None);
+        assert_eq!(accepted_window(&ack_of(&[]), 2), None, "an empty ack accepts nothing");
+    }
+
+    #[test]
+    fn accepted_window_ignores_items_beyond_frame() {
+        use gw::TxAckStatus::*;
+        // A status for an item that wasn't sent answers nothing.
+        assert_eq!(accepted_window(&ack_of(&[TooLate, Ok]), 1), None);
+    }
+
+    #[test]
+    fn planned_windows_match_items() {
+        let _g = crate::lns::CACHE_TEST_LOCK.lock().unwrap();
+        crate::lns::clear_context_cache();
+        let rc = eu868_rc();
+        let pdu = [0xDE, 0xAD];
+        let lockstep = |p: &PlannedDownlink| {
+            assert_eq!(p.windows.len(), p.frame.items.len());
+            for (w, item) in p.windows.iter().zip(&p.frame.items) {
+                assert_eq!(w.freq, item.tx_info.as_ref().unwrap().frequency, "{:?}", w);
+            }
+        };
+
+        let xtime = (3 << 48) | 0x0001_0000;
+        let a = build_class_a_downlink(&make_class_a_msg(xtime), &rc, &pdu).unwrap();
+        lockstep(&a);
+        assert_eq!(
+            a.windows,
+            vec![
+                Window { kind: WindowKind::Rx1, dr: 0, freq: 868_100_000 },
+                Window { kind: WindowKind::Rx2, dr: 0, freq: 869_525_000 },
+            ]
+        );
+        assert_eq!(a.session, Some(3));
+
+        let mut rx1_only = make_class_a_msg(xtime);
+        rx1_only.rx2_dr = None;
+        let a1 = build_class_a_downlink(&rx1_only, &rc, &pdu).unwrap();
+        lockstep(&a1);
+        assert_eq!(a1.windows.iter().map(|w| w.kind).collect::<Vec<_>>(), vec![WindowKind::Rx1]);
+
+        let class_b: DownlinkMessage = serde_json::from_str(
+            r#"{"msgtype":"dnmsg","dC":1,"diid":5,"pdu":"DEAD","DR":3,"Freq":869525000,"gpstime":1400000000000000}"#,
+        )
+        .unwrap();
+        let b = build_class_b_downlink(&class_b, &rc, &pdu).unwrap();
+        lockstep(&b);
+        assert_eq!(b.windows, vec![Window { kind: WindowKind::ClassB, dr: 3, freq: 869_525_000 }]);
+        assert_eq!(b.session, None, "GPS-timed: no counter base");
+
+        let c = build_class_c_downlink(&make_class_c_msg_with_xtime(xtime), &rc, &pdu).unwrap();
+        lockstep(&c);
+        assert_eq!(c.windows.iter().map(|w| w.kind).collect::<Vec<_>>(), vec![WindowKind::Rx1, WindowKind::Rx2]);
+        assert_eq!(c.session, Some(3));
+
+        let mut immediate = make_class_c_msg_with_xtime(xtime);
+        immediate.xtime = None;
+        let ci = build_class_c_downlink(&immediate, &rc, &pdu).unwrap();
+        lockstep(&ci);
+        assert_eq!(ci.windows, vec![Window { kind: WindowKind::ClassCImmediate, dr: 0, freq: 869_525_000 }]);
+        assert_eq!(ci.session, None, "sent at once: no counter base");
+    }
+
+    #[test]
+    fn dntxed_carries_dr_freq_seqno_of_used_window() {
+        let _g = crate::lns::CACHE_TEST_LOCK.lock().unwrap();
+        let tag = session::start_new_session();
+        let mut msg = make_class_a_msg(((tag as i64) << 48) | 0x0001_0000);
+        msg.rctx = Some(2);
+        msg.gpstime = Some(0);
+        let rx2 = Window { kind: WindowKind::Rx2, dr: 0, freq: 869_525_000 };
+        let json: serde_json::Value =
+            serde_json::from_str(&dntxed_json(&msg, 1, "01-01-01-01-01-01-01-01", &rx2).unwrap()).unwrap();
+        assert_eq!(json["msgtype"], "dntxed");
+        assert_eq!(json["diid"], 1);
+        assert_eq!(json["seqno"], 1);
+        assert_eq!(json["DR"], 0);
+        assert_eq!(json["Freq"], 869_525_000);
+        assert_eq!(json["DevEui"], "01-01-01-01-01-01-01-01");
+        assert_eq!(json["rctx"], 2);
+        assert_eq!(json["xtime"], ((tag as i64) << 48) | 0x0001_0000);
+    }
+
+    #[test]
+    fn dntxed_xtime_echoes_current_session() {
+        let _g = crate::lns::CACHE_TEST_LOCK.lock().unwrap();
+        let tag = session::start_new_session();
+        let echoed = ((tag as i64) << 48) | 0x0123_4567;
+        assert_eq!(dntxed_xtime(Some(echoed)), echoed);
+    }
+
+    #[test]
+    fn dntxed_xtime_without_echo_is_current_session_and_never_zero() {
+        let _g = crate::lns::CACHE_TEST_LOCK.lock().unwrap();
+        let tag = session::start_new_session();
+        // No uplink yet in this session: the counter is 0, the tag still current.
+        let x = dntxed_xtime(None);
+        assert_eq!(x, (tag as i64) << 48);
+        assert_ne!(x, 0);
+        // After an uplink, the counter is an estimate from it, never below it.
+        let crate::lns::session::UplinkTime::Forward { counter, .. } = session::observe_uplink(5_000_000)
+        else {
+            panic!("the uplink was dropped");
+        };
+        let x = dntxed_xtime(None);
+        assert_eq!(((x >> 48) & 0xFF) as u8, tag);
+        assert!(x & 0x0000_FFFF_FFFF_FFFF >= counter, "{:#x} below {:#x}", x, counter);
+    }
+
+    #[test]
+    fn dntxed_xtime_replaces_echo_from_old_session() {
+        let _g = crate::lns::CACHE_TEST_LOCK.lock().unwrap();
+        let old = session::start_new_session();
+        let echoed = ((old as i64) << 48) | 0x0123_4567;
+        let tag = session::start_new_session();
+        let x = dntxed_xtime(Some(echoed));
+        assert_eq!(((x >> 48) & 0xFF) as u8, tag);
+        assert_ne!(x, echoed);
+    }
+
+    #[test]
+    fn downlink_for_closed_connection_is_not_sent() {
+        let _g = crate::lns::CACHE_TEST_LOCK.lock().unwrap();
+        crate::lns::clear_context_cache();
+        let planned = build_class_c_downlink(&{
+            let mut m = make_class_c_msg_with_xtime(0);
+            m.xtime = None;
+            m
+        }, &eu868_rc(), &[0xDE, 0xAD])
+        .unwrap();
+        let (conn, mut rx) = open_conn();
+        conn.close();
+        // No backend is installed in unit tests, so reaching it would give Failed.
+        let outcome = block_on(transmit(&planned, &conn));
+        assert!(matches!(outcome, TxOutcome::Skipped("LNS connection closed")), "{:?}", outcome);
+        assert!(!conn.send("dntxed".into()), "a closed connection takes no message");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn session_rechecked_before_send() {
+        let _g = crate::lns::CACHE_TEST_LOCK.lock().unwrap();
+        crate::lns::clear_context_cache();
+        let current = session::start_new_session();
+        let mut planned =
+            build_class_a_downlink(&make_class_a_msg(((current as i64) << 48) | 1_000), &eu868_rc(), &[0xDE])
+                .unwrap();
+        let (conn, _rx) = open_conn();
+
+        planned.session = Some(current.wrapping_add(1));
+        let outcome = block_on(transmit(&planned, &conn));
+        assert!(matches!(outcome, TxOutcome::Skipped("session changed")), "{:?}", outcome);
+
+        // In the current session it goes on to the backend (absent here, so it fails).
+        planned.session = Some(current);
+        let outcome = block_on(transmit(&planned, &conn));
+        assert!(matches!(outcome, TxOutcome::Failed(_)), "{:?}", outcome);
+    }
+
+    // -----------------------------------------------------------------------
     // RxDelay and the session check
     // -----------------------------------------------------------------------
 
@@ -589,11 +1091,11 @@ mod tests {
         let rc = eu868_rc();
         let mut msg = make_class_a_msg((1 << 48) | 0x0001_0000);
         msg.rx_delay = Some(0);
-        let frame = build_class_a_downlink(&msg, &rc, &[0xDE, 0xAD]).unwrap();
+        let frame = build_class_a_downlink(&msg, &rc, &[0xDE, 0xAD]).unwrap().frame;
         assert_eq!(rx1_delay_secs(&frame), 1, "Class A RX1 is 1 s, not at the uplink's own time");
         let mut msg = make_class_c_msg_with_xtime((1 << 48) | 0x0001_0000);
         msg.rx_delay = Some(0);
-        let frame = build_class_c_downlink(&msg, &rc, &[0xDE, 0xAD]).unwrap();
+        let frame = build_class_c_downlink(&msg, &rc, &[0xDE, 0xAD]).unwrap().frame;
         assert_eq!(rx1_delay_secs(&frame), 1, "Class C with xtime likewise");
     }
 
@@ -604,7 +1106,7 @@ mod tests {
         crate::lns::clear_context_cache();
         let mut msg = make_class_a_msg((1 << 48) | 0x0002_0000);
         msg.rx_delay = None;
-        let frame = build_class_a_downlink(&msg, &eu868_rc(), &[0xDE, 0xAD]).unwrap();
+        let frame = build_class_a_downlink(&msg, &eu868_rc(), &[0xDE, 0xAD]).unwrap().frame;
         assert_eq!(rx1_delay_secs(&frame), 1);
     }
 
@@ -649,7 +1151,7 @@ mod tests {
 
         let msg = make_class_a_msg(xtime);
         let rc = eu868_rc();
-        let frame = build_class_a_downlink(&msg, &rc, &[0xDE, 0xAD, 0xBE, 0xEF]).unwrap();
+        let frame = build_class_a_downlink(&msg, &rc, &[0xDE, 0xAD, 0xBE, 0xEF]).unwrap().frame;
 
         for item in &frame.items {
             let ctx = item.tx_info.as_ref().unwrap().context.clone();
@@ -671,7 +1173,7 @@ mod tests {
 
         let msg = make_class_a_msg(xtime);
         let rc = eu868_rc();
-        let frame = build_class_a_downlink(&msg, &rc, &[0xDE, 0xAD, 0xBE, 0xEF]).unwrap();
+        let frame = build_class_a_downlink(&msg, &rc, &[0xDE, 0xAD, 0xBE, 0xEF]).unwrap().frame;
 
         let expected_fallback = count_us.to_be_bytes().to_vec();
         for item in &frame.items {
@@ -699,7 +1201,7 @@ mod tests {
 
         let msg = make_class_c_msg_with_xtime(xtime);
         let rc = eu868_rc();
-        let frame = build_class_c_downlink(&msg, &rc, &[0xDE, 0xAD, 0xBE, 0xEF]).unwrap();
+        let frame = build_class_c_downlink(&msg, &rc, &[0xDE, 0xAD, 0xBE, 0xEF]).unwrap().frame;
 
         for item in &frame.items {
             let ctx = item.tx_info.as_ref().unwrap().context.clone();
@@ -720,7 +1222,7 @@ mod tests {
 
         let msg = make_class_c_msg_with_xtime(xtime);
         let rc = eu868_rc();
-        let frame = build_class_c_downlink(&msg, &rc, &[0xDE, 0xAD, 0xBE, 0xEF]).unwrap();
+        let frame = build_class_c_downlink(&msg, &rc, &[0xDE, 0xAD, 0xBE, 0xEF]).unwrap().frame;
 
         let expected_fallback = count_us.to_be_bytes().to_vec();
         for item in &frame.items {

@@ -130,6 +130,12 @@
 [[test]]
   name = "gps_feature_udp"
   required-features = ["semtech_udp"]
+[[test]]
+  name = "downlink_txack"
+  required-features = ["concentratord"]
+[[test]]
+  name = "downlink_txack_udp"
+  required-features = ["semtech_udp"]
 
   # Debian packaging.
   [package.metadata.deb]

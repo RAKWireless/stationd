@@ -17,11 +17,22 @@ use super::messages::{
     DownlinkMessage, DownlinkSchedule, GenericMessage, RouterConfig, TimesyncResponse,
     VersionMessage,
 };
-use super::{downlink, router_config, session, LAST_MUX_TIME, ROUTER_CONFIG, WS_SENDER};
+use super::downlink::{self, Conn};
+use super::{router_config, LAST_MUX_TIME, ROUTER_CONFIG, WS_SENDER};
 use crate::config::Configuration;
 
 /// How long a requested close waits for the writer to send the close frame.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Closes a connection's `Conn` when `run` returns, whichever way it does, so that the
+/// downlink tasks it spawned send nothing more.
+struct CloseOnDrop(Conn);
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
 
 /// Run the WebSocket connection to the LNS MUXS server.
 ///
@@ -64,6 +75,10 @@ pub async fn run(
 
     // Create a channel for outgoing messages.
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    // This connection, as the downlink tasks see it. Closed before the writer stops on
+    // every way out of here.
+    let conn = Conn::new(tx.clone());
+    let conn_guard = CloseOnDrop(conn.clone());
 
     // Store the sender globally.
     {
@@ -126,6 +141,7 @@ pub async fn run(
                 let reason = super::take_reconnect_reason()
                     .unwrap_or_else(|| "reconnect requested".to_string());
                 warn!("Closing the LNS connection: {}", reason);
+                conn_guard.0.close();
                 if let Some(tx) = close_tx.take() {
                     let _ = tx.send(());
                 }
@@ -149,7 +165,7 @@ pub async fn run(
         match msg {
             Message::Text(text) => {
                 if let Err(e) =
-                    handle_text_message(&text, &tx, gateway_id, conf).await
+                    handle_text_message(&text, &conn, gateway_id, conf).await
                 {
                     error!("Handle text message error: {}", e);
                 }
@@ -168,13 +184,14 @@ pub async fn run(
         }
     }
 
+    conn_guard.0.close();
     write_handle.abort();
     Ok(())
 }
 
 async fn handle_text_message(
     text: &str,
-    tx: &mpsc::UnboundedSender<String>,
+    conn: &Conn,
     _gateway_id: &str,
     _conf: &Configuration,
 ) -> Result<()> {
@@ -239,18 +256,15 @@ async fn handle_text_message(
                 }
             };
 
-            // The session in force now, not when the connection opened: the backend may
-            // have restarted to apply a channel plan since.
-            match downlink::handle_dnmsg(&msg, &rc, session::current()).await {
-                Ok(Some(dntxed_json)) => {
-                    tx.send(dntxed_json)
-                        .map_err(|e| anyhow!("Send dntxed error: {}", e))?;
-                }
-                Ok(None) => {}
-                Err(e) => {
+            // In a task of its own, so that a backend slow to answer doesn't hold up the
+            // messages behind this one. The task reads the session in force when it runs,
+            // not when the connection opened: the backend may have restarted since.
+            let conn = conn.clone();
+            tokio::spawn(async move {
+                if let Err(e) = downlink::handle_dnmsg(msg, rc, conn).await {
                     error!("Handle dnmsg error: {}", e);
                 }
-            }
+            });
         }
 
         "dnsched" => {
@@ -274,9 +288,7 @@ async fn handle_text_message(
                 }
             };
 
-            if let Err(e) = downlink::handle_dnsched(&msg, &rc, session::current()).await {
-                error!("Handle dnsched error: {}", e);
-            }
+            tokio::spawn(downlink::handle_dnsched(msg, rc, conn.clone()));
         }
 
         "timesync" => {
@@ -320,7 +332,7 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         let conf = Configuration::default();
         let response = r#"{"msgtype":"timesync","txtime":1000,"gpstime":1356000000000000,"xtime":281474976710656,"MuxTime":1700000000.5}"#;
-        handle_text_message(response, &tx, "0016c001ff10a235", &conf)
+        handle_text_message(response, &Conn::new(tx), "0016c001ff10a235", &conf)
             .await
             .unwrap();
         assert!(rx.try_recv().is_err(), "nothing is sent back");
