@@ -78,7 +78,9 @@ A single statically-linkable Rust binary (~3,000 lines) that implements BasicSta
 | `config.rs` | TOML config structs with serde, environment variable substitution. |
 | `backend/` | `Backend` trait (`get_gateway_id`, `send_downlink_frame`, `send_configuration_command`) with Concentratord and Semtech UDP implementations. |
 | `lns/` | WebSocket lifecycle, router discovery, message routing, uplink/downlink conversion, channel plan management, time sync. |
-| `cups/` | CUPS update loop, HTTPS client, credential persistence and CRC tracking. |
+| `cups/` | CUPS update loop and HTTPS client: reports the sets and URIs in use, validates and commits what the server sends. |
+| `credentials/` | The credential set and URI in effect for the LNS and for CUPS, the CUPS credential store (generation folders and a pointer file), CRCs, and the failure warning. |
+| `tls.rs` | PEM or DER parsing and the rustls client configuration shared by the LNS, router discovery and CUPS. |
 | `metadata.rs` | Static and command-sourced gateway metadata attached to uplinks. |
 | `logging.rs` | stdout and syslog logger initialization. |
 | `cmd/configfile.rs` | Config template generator (`stationd configfile`). |
@@ -96,7 +98,7 @@ The binary runs on the Tokio multi-thread async runtime. Key concurrent tasks:
 | CUPS update loop | `tokio::spawn` | Periodic HTTPS update checks. |
 | Context cache sweep | `tokio::spawn` (optional) | Evicts expired entries from the `rx_info.context` cache every 30 s (only when `context_caching` is enabled). |
 
-Global state uses `LazyLock<RwLock<T>>` for read-heavy data (router config, gateway ID, session counter), `mpsc::UnboundedSender` for the WebSocket write queue, and `LazyLock<Mutex<HashMap>>` for the optional context cache.
+Global state uses `LazyLock<RwLock<T>>` for read-heavy data (router config, gateway ID, session counter), `mpsc::UnboundedSender` for the WebSocket write queue, and `LazyLock<Mutex<HashMap>>` for the optional context cache. Every access to the CUPS credential store goes through one `std::sync::Mutex<()>`, so a reader never mixes two generations. A `tokio::sync::Notify` with a stored reason asks the open LNS connection to close and reconnect, for example after a TC update from CUPS.
 
 ## 5. Functional Requirements
 
@@ -122,9 +124,9 @@ Global state uses `LazyLock<RwLock<T>>` for read-heavy data (router config, gate
 |---|---|---|
 | CUPS-01 | POST `/update-info` with router ID, current URIs, credential CRCs, and signature key CRCs. | Done |
 | CUPS-02 | Parse binary CUPS response (URI updates, credential blobs, signature, update payload). | Done |
-| CUPS-03 | Persist updated TC URI and credentials to disk for restart recovery. | Done |
-| CUPS-04 | Inject updated TC URI and auth headers into the LNS connection at runtime. | Done |
-| CUPS-05 | Use CRC32-based diffing to avoid unnecessary credential rotation. | Done |
+| CUPS-03 | Validate each credential set before storing it, and commit it in `credentials_dir` as a complete generation folder (`<cat>.d/<n>/`, Basic Station's file names) made current by one atomic rename of the pointer `<cat>.current`. A running process uses the old set or the new one, never a mix; across a power loss, the old or the new one survives, each complete, as far as the filesystem honours sync and rename. The previous generation is kept as a backup. Folders are `0700`, files `0600`. The `tc.cred`, `cups.cred` and `tc.uri` of 0.4.0 and earlier are imported once. | Done |
+| CUPS-04 | CUPS-provided credentials and URIs win over the config files once committed, which stay as the bootstrap set. The TC URI replaces `lns.server`; an explicit `lns.discovery_endpoint` still sets the discovery base. A TC update closes the LNS connection (code 1000) so that it reconnects with the new set. Nothing in `credentials_dir` is used while CUPS is disabled. | Done |
+| CUPS-05 | Report `cupsCredCrc` and `tcCredCrc` as Basic Station does: CRC32 chained over trust, certificate and key of the set in use, 4 zero bytes for a missing element. A delivered set is then reported with the CRC of the blob the server sent, so the server stops resending it. | Done |
 | CUPS-06 | Configurable sync intervals: `oksync_interval` (success, default 24h), `resync_interval` (failure, default 60s). | Done |
 
 ### 5.3 Backend: ChirpStack Concentratord
@@ -153,10 +155,10 @@ Global state uses `LazyLock<RwLock<T>>` for read-heavy data (router config, gate
 
 | ID | Requirement | Status |
 |---|---|---|
-| AUTH-01 | Server-only TLS (custom CA cert). | Done |
-| AUTH-02 | Mutual TLS (client cert + key). | Done |
-| AUTH-03 | Token-based auth (Authorization header extracted from key file). | Done |
-| AUTH-04 | Apply same TLS configuration to both LNS WebSocket and CUPS HTTPS. | Done |
+| AUTH-01 | Server-only TLS. A configured or CUPS-provided trust file is the only trust anchor; the system roots (LNS) or the roots built into stationd (CUPS) are used only when no trust file exists. | Done |
+| AUTH-02 | Mutual TLS. Certificates and keys in PEM or DER, told apart by content; PKCS#8, SEC1 or PKCS#1 keys; a DER key must end where its structure ends. A file that can't be read or parsed is an error naming it. | Done |
+| AUTH-03 | Token auth: a config key file holds a bare token sent as `Authorization: Bearer <token>`; a CUPS-provided token is the header line the server sent. | Done |
+| AUTH-04 | One loader and one rustls configuration builder for the LNS WebSocket, router discovery and CUPS HTTPS. | Done |
 
 ### 5.6 Configuration
 
@@ -238,7 +240,7 @@ Global state uses `LazyLock<RwLock<T>>` for read-heavy data (router config, gate
 |---|---|
 | Async runtime | `tokio` (multi-thread) |
 | WebSocket | `tokio-tungstenite` |
-| TLS | `rustls`, `rustls-native-certs` |
+| TLS | `rustls` (ring), `rustls-pki-types`, `rustls-native-certs`, `webpki-roots` |
 | HTTP client | `reqwest` (rustls backend) |
 | Protobuf / LoRaWAN types | `chirpstack_api`, `lrwn_filters` |
 | ZMQ (optional) | `zmq` |
@@ -249,17 +251,19 @@ Global state uses `LazyLock<RwLock<T>>` for read-heavy data (router config, gate
 
 ### 9.1 Unit Tests
 
-49 synchronous unit tests sit next to the code they cover:
+106 unit tests sit next to the code they cover:
 
 - **Semtech UDP structs** (`backend/semtech_udp/structs.rs`, 13): LoRa and FSK uplink parsing, GPS timing, fine timestamps and downlink frame formatting.
-- **LNS state** (`lns/mod.rs`, 12): the context cache (hits, misses, expiry) and `xtime` assembly, including synthesized counters for mesh-relayed uplinks.
+- **TLS** (`tls.rs`, 15): PEM and DER certificates and keys in every encoding, trailing bytes after a DER key, malformed PEM, the trust-anchor rule, errors that carry no key material.
+- **Credentials** (`credentials/`, 37): splitting CUPS blobs and their CRCs; the store's commit with a failure injected at every step, crash recovery, legacy import (including damaged stores), file modes; which set is in effect; the failure classification and warning.
+- **LNS state** (`lns/mod.rs`, 14): the context cache (hits, misses, expiry), `xtime` assembly including synthesized counters for mesh-relayed uplinks, the discovery base, and a refused connection not counting as a credential failure.
 - **Downlinks** (`lns/downlink.rs`, 13): context restoration for Class A and C, mesh detection and TX power, and the `xtime` offset probe.
 - **Router configuration** (`lns/router_config.rs`, 5): region default EIRP and its clamping.
 - **Router discovery** (`lns/discovery.rs`, 2): EUI-64 to ID6 conversion.
-- **CUPS client** (`cups/client.rs`, 2): parsing of the binary `update-info` response.
-- **Firmware string** (`lib.rs`, 1) and **EUI formatting** (`lns/uplink.rs`, 1).
+- **CUPS client** (`cups/client.rs`, 4): parsing of the binary `update-info` response, the URIs reported, the client built from DER and token sets.
+- **Firmware string** (`lib.rs`, 1), **EUI formatting** (`lns/uplink.rs`, 1) and the **config template** (`cmd/configfile.rs`, 1).
 
-`cups/credentials.rs` has no unit tests.
+The store tests show the commit protocol's states under injected failures; what a power cut does depends on the filesystem.
 
 ### 9.2 Integration Testing
 
@@ -272,10 +276,12 @@ The simulators live once, as engines under `tests/common/`, and are shared by th
 | `lns.rs` | an LNS: router discovery and the MUXS WebSocket, over `ws://` or `wss://` with an optional client certificate requirement |
 | `cups.rs` | a CUPS server: the binary `update-info` response, credential sets in PEM or DER, over HTTP or HTTPS |
 
-The harness (`tests/common/forwarder.rs`) runs stationd's real backends and LNS client inside the test process, against these fakes over real sockets; nothing in `src/` exists for testing. Because stationd keeps its state in process-wide statics, each test binary starts exactly one forwarder and runs its tests one at a time; before each test the harness restores the fakes and makes the forwarder reconnect. A test that needs different options goes in its own `tests/*.rs` file.
+The harness (`tests/common/forwarder.rs`) runs stationd's real backends and LNS client inside the test process, against these fakes over real sockets; nothing in `src/` exists for the harness. Because stationd keeps its state in process-wide statics, each test binary starts exactly one forwarder and runs its tests one at a time; before each test the harness restores the fakes and makes the forwarder reconnect. A test that needs different options goes in its own `tests/*.rs` file.
 
 - `tests/harness_smoke*.rs`: a round trip of `version`, `router_config` and an uplink over Concentratord, over `wss://` with a client certificate, and over Semtech UDP.
 - `tests/harness_contract*.rs`: the harness's own guarantees: recovery after a failed test, late replies discarded, restarts.
+- `tests/lns_der_credentials.rs`: the LNS over mutual TLS with every credential file in DER, and the certificate the fake LNS saw.
+- `tests/cups_update.rs`: CUPS cycles run in-process (`cups::run_update`) against `FakeCups`: credential rotation checked by the client certificate each server saw, URI redirection, CRC convergence, token sets, failure classification on real errors, and a scan of the logs for credential material. The fakes record the SHA-256 of each client certificate presented.
 - `tests/fake_engines.rs` and `tests/fake_servers.rs`: the fakes themselves, including the CUPS response checked against stationd's own parser and TLS handshakes refused for a missing or foreign client certificate.
 - `tests/pki_fixtures.rs`: the committed test PKI in `tests/fixtures/pki/` (regenerated by its `gen.sh`; public test material only).
 
@@ -336,7 +342,8 @@ make package/luci-app-stationd/compile
 |---|---|
 | Graceful shutdown | The process blocks on SIGINT/SIGTERM and exits; in-flight downlinks are not drained. |
 | GPS detection | No mechanism to detect GPS availability at connect time; the `features` field in the version message is sent empty. |
-| Self-update | CUPS update payloads are parsed but not applied; the binary does not replace itself. |
+| Self-update | CUPS update payloads are logged and ignored; the binary does not replace itself. The `sig_keys` CRCs are still reported. |
+| CUPS credentials | A CUPS-provided set that parses but can't connect is not rolled back. After 3 attempts in a row fail at TLS or authentication, the log names the restore commands; a server that still offers the set delivers it again. What a power cut during a commit leaves has not been tested on OpenWrt's overlay filesystem. |
 | Single gateway | Each instance serves one gateway; fleet management requires one process per gateway. |
 | Class B beaconing | Beacon downlinks are forwarded via `dnsched` but no local beacon scheduling is performed. |
 | Backend hot-swap | Changing `backend.enabled` requires a restart. |

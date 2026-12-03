@@ -66,6 +66,9 @@
   ] }
   rustls-native-certs = "0.8"
   rustls-pki-types = "1.12"
+  # The CUPS client's trust anchors when no CUPS trust file exists. reqwest's rustls-tls
+  # feature already links it; the CUPS client now gets a rustls config built here.
+  webpki-roots = "1"
   reqwest = { version = "0.12", default-features = false, features = [
     "rustls-tls",
     "json",
@@ -82,6 +85,9 @@
     "logging",
   ] }
   tempfile = "3.25"
+  # Fingerprints of the client certificates the fake servers receive. Already linked
+  # through rustls.
+  ring = "0.17"
 
 # Targets that need a backend say so, so that a build without that backend skips them
 # instead of failing.
@@ -106,6 +112,9 @@
 [[test]]
   name = "harness_smoke_udp"
   required-features = ["semtech_udp"]
+[[test]]
+  name = "lns_der_credentials"
+  required-features = ["concentratord"]
 
   # Debian packaging.
   [package.metadata.deb]

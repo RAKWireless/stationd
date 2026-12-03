@@ -1,8 +1,10 @@
 use anyhow::Result;
-use log::debug;
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
+use log::{debug, info};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
 use crate::config::Configuration;
+use crate::credentials::{Category, CredSet, LoadFailure};
+use crate::tls;
 
 /// Parsed CUPS update response.
 #[derive(Debug, Default)]
@@ -16,34 +18,57 @@ pub struct CupsUpdateResponse {
     pub update_data: Option<Vec<u8>>,
 }
 
-/// Send CUPS update-info request.
-#[allow(clippy::too_many_arguments)]
-pub async fn post_update_info(
-    cups_server: &str,
-    router_id6: &str,
+/// The `update-info` request body. `cups_uri` and `tc_uri` are the URIs in use, which a
+/// server compares with the ones it would send.
+pub fn update_info_body(
+    router: &str,
     cups_uri: &str,
+    tc_uri: &str,
+    cups_crc: u32,
+    tc_crc: u32,
+    keys: &[u32],
+    package: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "router": router,
+        "cupsUri": cups_uri,
+        "tcUri": tc_uri,
+        "cupsCredCrc": cups_crc,
+        "tcCredCrc": tc_crc,
+        "station": "2.0.6(linux/std)",
+        "model": std::env::consts::ARCH,
+        "package": package,
+        "keys": keys,
+    })
+}
+
+/// Send CUPS update-info request to the CUPS URI in use, with the CUPS set in use.
+pub async fn post_update_info(
+    cups: &CredSet,
+    router_id6: &str,
     tc_uri: &str,
     cups_cred_crc: u32,
     tc_cred_crc: u32,
     sig_key_crcs: &[u32],
     conf: &Configuration,
 ) -> Result<Vec<u8>> {
-    let url = format!("{}/update-info", cups_server.trim_end_matches('/'));
+    if cups.uri.is_empty() {
+        return Err(anyhow!("No CUPS server URI configured"));
+    }
+    let url = format!("{}/update-info", cups.uri.trim_end_matches('/'));
     debug!("CUPS POST to {}", url);
 
-    let body = serde_json::json!({
-        "router": router_id6,
-        "cupsUri": cups_uri,
-        "tcUri": tc_uri,
-        "cupsCredCrc": cups_cred_crc,
-        "tcCredCrc": tc_cred_crc,
-        "station": "2.0.6(linux/std)",
-        "model": std::env::consts::ARCH,
-        "package": crate::firmware_version(&conf.backend.enabled),
-        "keys": sig_key_crcs,
-    });
+    let body = update_info_body(
+        router_id6,
+        &cups.uri,
+        tc_uri,
+        cups_cred_crc,
+        tc_cred_crc,
+        sig_key_crcs,
+        &crate::firmware_version(&conf.backend.enabled),
+    );
 
-    let client = build_client(conf)?;
+    let client = build_client(cups).map_err(|e| e.context(LoadFailure(Category::Cups)))?;
     let resp = client
         .post(&url)
         .json(&body)
@@ -161,30 +186,29 @@ pub fn parse_response(data: &[u8]) -> Result<CupsUpdateResponse> {
     Ok(resp)
 }
 
-fn build_client(conf: &Configuration) -> Result<reqwest::Client> {
+/// A client for the CUPS set in use: its trust file as the only anchor (the bundled roots
+/// without one), its client certificate, or its token header.
+pub fn build_client(cups: &CredSet) -> Result<reqwest::Client> {
+    let headers = cups.token_headers()?;
+    let built = tls::client_config(&cups.tls_elements()?, tls::Fallback::BundledRoots)?;
+    info!("CUPS credentials {}", cups.summary(&built.summary));
+
     let mut builder = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(30));
+        .timeout(std::time::Duration::from_secs(30))
+        // reqwest accepts only a `rustls::ClientConfig` by value, of the same rustls
+        // version it links; anything else fails every request at runtime.
+        .use_preconfigured_tls(built.config);
 
-    if !conf.cups.ca_cert.is_empty() {
-        let ca_data = std::fs::read(&conf.cups.ca_cert)?;
-        let cert = reqwest::Certificate::from_pem(&ca_data)?;
-        builder = builder.add_root_certificate(cert);
-    }
-
-    if !conf.cups.tls_cert.is_empty() && !conf.cups.tls_key.is_empty() {
-        let cert_data = std::fs::read(&conf.cups.tls_cert)?;
-        let key_data = std::fs::read(&conf.cups.tls_key)?;
-        let mut identity_pem = cert_data;
-        identity_pem.extend_from_slice(&key_data);
-        let identity = reqwest::Identity::from_pem(&identity_pem)?;
-        builder = builder.identity(identity);
-    } else if conf.cups.tls_cert.is_empty() && !conf.cups.tls_key.is_empty() {
-        let token = std::fs::read_to_string(&conf.cups.tls_key)?.trim().to_string();
-        let mut headers = HeaderMap::new();
-        let auth_value = HeaderValue::from_str(&format!("Bearer {}", token))?;
-        headers.insert(AUTHORIZATION, auth_value);
-        builder = builder.default_headers(headers);
+    if !headers.is_empty() {
+        let mut map = HeaderMap::new();
+        for (name, value) in headers {
+            let name = HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| anyhow!("token header: invalid header name"))?;
+            let value = HeaderValue::from_str(&value).map_err(|_| anyhow!("token header: invalid header value"))?;
+            map.insert(name, value);
+        }
+        builder = builder.default_headers(map);
     }
 
     Ok(builder.build()?)
@@ -193,6 +217,79 @@ fn build_client(conf: &Configuration) -> Result<reqwest::Client> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::credentials::{self, Category, blob, store};
+
+    fn fixture_path(name: &str) -> String {
+        format!("{}/tests/fixtures/pki/{}", env!("CARGO_MANIFEST_DIR"), name)
+    }
+
+    fn conf(dir: &std::path::Path) -> Configuration {
+        let mut conf = Configuration::default();
+        conf.cups.enabled = true;
+        conf.cups.credentials_dir = dir.display().to_string();
+        conf.cups.server = "https://configured-cups:8443".into();
+        conf.lns.server = "wss://configured-lns:8887".into();
+        conf
+    }
+
+    fn body_uris(conf: &Configuration) -> (String, String) {
+        let cups = credentials::effective(conf, Category::Cups);
+        let tc = credentials::effective(conf, Category::Tc);
+        let body = update_info_body("0016:c001:ff10:a235", &cups.uri, &tc.uri, cups.crc(), tc.crc(), &[], "p");
+        (
+            body["cupsUri"].as_str().unwrap().to_string(),
+            body["tcUri"].as_str().unwrap().to_string(),
+        )
+    }
+
+    #[test]
+    fn update_info_reports_effective_uris() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conf = conf(tmp.path());
+        assert_eq!(
+            body_uris(&conf),
+            ("https://configured-cups:8443".to_string(), "wss://configured-lns:8887".to_string())
+        );
+        for (cat, uri) in [(Category::Cups, "https://from-cups:8443"), (Category::Tc, "wss://from-cups:8887")] {
+            let update = store::Update { uri: Some(uri.into()), cred: None };
+            store::commit(tmp.path(), cat, &update).unwrap();
+        }
+        assert_eq!(
+            body_uris(&conf),
+            ("https://from-cups:8443".to_string(), "wss://from-cups:8887".to_string())
+        );
+        let body = update_info_body("r", "c", "t", 1, 2, &[3, 4], "pkg");
+        assert_eq!(body["cupsCredCrc"], 1);
+        assert_eq!(body["tcCredCrc"], 2);
+        assert_eq!(body["keys"], serde_json::json!([3, 4]));
+        assert_eq!(body["package"], "pkg");
+    }
+
+    #[test]
+    fn cups_client_accepts_built_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut conf = conf(tmp.path());
+        conf.cups.ca_cert = fixture_path("ca.der");
+        conf.cups.tls_cert = fixture_path("client.der");
+        conf.cups.tls_key = fixture_path("client.key.pkcs8.der");
+        assert!(build_client(&credentials::effective(&conf, Category::Cups)).is_ok());
+
+        // No trust file: the bundled roots.
+        conf.cups.ca_cert = String::new();
+        assert!(build_client(&credentials::effective(&conf, Category::Cups)).is_ok());
+
+        // A CUPS-provided token set.
+        let token = std::fs::read_to_string(fixture_path("token.txt")).unwrap();
+        let set = [
+            std::fs::read(fixture_path("ca.der")).unwrap(),
+            blob::ABSENT.to_vec(),
+            format!("Authorization: Bearer {}\r\n", token.trim()).into_bytes(),
+        ]
+        .concat();
+        let update = store::Update { uri: None, cred: Some(blob::split(&set).unwrap()) };
+        store::commit(tmp.path(), Category::Cups, &update).unwrap();
+        assert!(build_client(&credentials::effective(&conf, Category::Cups)).is_ok());
+    }
 
     #[test]
     fn test_parse_empty_response() {

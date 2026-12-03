@@ -197,7 +197,7 @@ cargo run --example fake_cups -- --bind 127.0.0.1:8443 \
 | `--update`, `--sig`, `--sig-key-crc` | An update payload, its signature and the signing key's CRC |
 | `--deliver` | `when-different` (default): send a URI or credential set only while the station reports a different one, as a real CUPS server does. `always`: send everything every time |
 
-Certificate and key files may be PEM or DER. A credential set is assembled as a station stores it: trust, then the client certificate (or 4 zero bytes in token mode), then the key. A token file holding a bare token becomes an `Authorization: Bearer <token>` header line; one already holding a header line is kept as it is. At start the tool prints each set's size and CRC, and each request is logged with its router, URIs, CRCs and key CRCs, what was delivered, and the raw request body.
+Certificate and key files may be PEM or DER. A credential set is assembled as a station stores it: trust, then the client certificate (or 4 zero bytes in token mode), then the key. A token file holding a bare token becomes an `Authorization: Bearer <token>` header line; one already holding a header line is kept as it is. At start the tool prints each set's size and CRC, and each request is logged with its router, the client certificate presented (`client_cert=`, the first 16 hex digits of its SHA-256, or `none`), URIs, CRCs and key CRCs, what was delivered, and the raw request body.
 
 ## Test PKI
 
@@ -230,8 +230,8 @@ cargo run --example load_test -- --lns-tls-cert tests/fixtures/pki/server.pem \
 cargo run -- -c lt.toml
 ```
 
-Remove `tls_cert` and `tls_key` from `lt.toml` to see a client without a certificate refused.
+Remove `tls_cert` and `tls_key` from `lt.toml` to see a client without a certificate refused. Each `[LNS] connection` line shows the client certificate presented (`client_cert=`, the first 16 hex digits of its SHA-256, or `none`).
 
 **Acknowledgement patterns and the report.** `load_test --backend concentratord --downlink-ratio 1 --ack-pattern "OK;TOO_LATE,TOO_LATE"`, or `--backend semtech_udp` with any of the `--tx-ack-*` flags, or `--backend concentratord --response-delay-ms 150` for replies that arrive after stationd has given up.
 
-**CUPS.** Run `fake_cups` as in its section above, `load_test` with the TLS flags as the LNS, and stationd with `[cups]` enabled: `server = "https://127.0.0.1:8443"`, `ca_cert`, `tls_cert` and `tls_key` from the test PKI, and `lns.server` left empty so that the TC URI from CUPS is used.
+**CUPS.** Run `fake_cups` as in its section above, `load_test` with the TLS flags as the LNS, and stationd with `[cups]` enabled: `server = "https://127.0.0.1:8443"`, `ca_cert`, `tls_cert` and `tls_key` from the test PKI, A TC URI delivered by CUPS replaces `lns.server` once it is committed.

@@ -1,13 +1,16 @@
-use std::fs;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
-use rustls_pki_types::pem::PemObject;
 use futures_util::{SinkExt, StreamExt};
 use log::{debug, error, info, warn};
-use tokio::sync::mpsc;
+use tokio::sync::futures::Notified;
+use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::Message;
 
 use super::messages::{
@@ -17,15 +20,24 @@ use super::messages::{
 use super::{downlink, router_config, timesync, LAST_MUX_TIME, ROUTER_CONFIG, WS_SENDER};
 use crate::config::Configuration;
 
+/// How long a requested close waits for the writer to send the close frame.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Run the WebSocket connection to the LNS MUXS server.
+///
+/// `connector` is the TLS configuration built from the credentials in effect. When
+/// `reconnect` fires, the connection is closed with code 1000 and `run` returns `Ok`, so
+/// that the connection loop reconnects. `version_sent` is set once the `version` message
+/// is out: from then on the attempt counts as a successful connection.
 pub async fn run(
     conf: &Configuration,
     muxs_uri: &str,
     gateway_id: &str,
     auth_headers: &[(String, String)],
+    connector: Arc<rustls::ClientConfig>,
+    mut reconnect: Pin<&mut Notified<'_>>,
+    version_sent: &mut bool,
 ) -> Result<()> {
-    let connector = build_tls_connector(conf)?;
-
     let mut request = muxs_uri.into_client_request()?;
     for (name, value) in auth_headers {
         request.headers_mut().insert(
@@ -72,24 +84,65 @@ pub async fn run(
     let version_json = serde_json::to_string(&version_msg)?;
     debug!("Sending version message: {}", version_json);
     ws_write.send(Message::Text(version_json.into())).await?;
+    *version_sent = true;
 
     let session = {
         let s = super::SESSION_COUNTER.read().unwrap();
         *s
     };
 
-    // Spawn task to forward outgoing messages.
-    let write_handle = tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
-            if let Err(e) = ws_write.send(Message::Text(msg.into())).await {
-                error!("WebSocket send error: {}", e);
-                break;
+    // Spawn task to forward outgoing messages. It owns the write half, so it also sends
+    // the close frame when a reconnect is requested.
+    let (close_tx, mut close_rx) = oneshot::channel::<()>();
+    let mut write_handle = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                msg = rx.recv() => match msg {
+                    Some(msg) => {
+                        if let Err(e) = ws_write.send(Message::Text(msg.into())).await {
+                            error!("WebSocket send error: {}", e);
+                            break;
+                        }
+                    }
+                    None => break,
+                },
+                requested = &mut close_rx => {
+                    if requested.is_ok() {
+                        let frame = CloseFrame {
+                            code: CloseCode::Normal,
+                            reason: "".into(),
+                        };
+                        if let Err(e) = ws_write.send(Message::Close(Some(frame))).await {
+                            debug!("Sending the close frame: {}", e);
+                        }
+                    }
+                    break;
+                }
             }
         }
     });
 
     // Read incoming messages.
-    while let Some(msg) = ws_read.next().await {
+    let mut close_tx = Some(close_tx);
+    loop {
+        let msg = tokio::select! {
+            msg = ws_read.next() => msg,
+            _ = reconnect.as_mut() => {
+                let reason = super::take_reconnect_reason()
+                    .unwrap_or_else(|| "reconnect requested".to_string());
+                warn!("Closing the LNS connection: {}", reason);
+                if let Some(tx) = close_tx.take() {
+                    let _ = tx.send(());
+                }
+                if tokio::time::timeout(CLOSE_TIMEOUT, &mut write_handle).await.is_err() {
+                    write_handle.abort();
+                }
+                return Ok(());
+            }
+        };
+        let Some(msg) = msg else {
+            break;
+        };
         let msg = match msg {
             Ok(m) => m,
             Err(e) => {
@@ -258,46 +311,4 @@ async fn handle_text_message(
     }
 
     Ok(())
-}
-
-pub fn build_tls_connector(conf: &Configuration) -> Result<Arc<rustls::ClientConfig>> {
-    let mut root_store = rustls::RootCertStore::empty();
-
-    // Load system root certificates.
-    let native_certs = rustls_native_certs::load_native_certs()
-        .certs;
-    for cert in native_certs {
-        root_store.add(cert)?;
-    }
-
-    // Load custom CA cert if configured.
-    if !conf.lns.ca_cert.is_empty() {
-        let ca_data = fs::read(&conf.lns.ca_cert)?;
-        let ca_certs = rustls_pki_types::CertificateDer::pem_slice_iter(ca_data.as_slice())
-            .filter_map(|r| r.ok())
-            .collect::<Vec<_>>();
-        for cert in ca_certs {
-            root_store.add(cert)?;
-        }
-    }
-
-    let builder = rustls::ClientConfig::builder().with_root_certificates(root_store);
-
-    let config = if !conf.lns.tls_cert.is_empty() && !conf.lns.tls_key.is_empty() {
-        // Mutual TLS.
-        let cert_data = fs::read(&conf.lns.tls_cert)?;
-        let key_data = fs::read(&conf.lns.tls_key)?;
-
-        let certs: Vec<_> = rustls_pki_types::CertificateDer::pem_slice_iter(cert_data.as_slice())
-            .filter_map(|r| r.ok())
-            .collect();
-        let key = rustls_pki_types::PrivateKeyDer::from_pem_slice(key_data.as_slice())
-            .map_err(|_| anyhow!("No private key found in TLS key file"))?;
-
-        builder.with_client_auth_cert(certs, key)?
-    } else {
-        builder.with_no_client_auth()
-    };
-
-    Ok(Arc::new(config))
 }

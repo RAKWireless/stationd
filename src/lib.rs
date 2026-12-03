@@ -1,13 +1,21 @@
+//! stationd's modules. The library exists so that the `stationd` binary and its
+//! integration tests share code; its items are not a stable API.
+
 #[macro_use]
 extern crate anyhow;
 
 pub mod backend;
 pub mod cmd;
 pub mod config;
+pub mod credentials;
 pub mod cups;
 pub mod lns;
 pub mod logging;
 pub mod metadata;
+pub mod tls;
+
+#[cfg(test)]
+pub(crate) mod test_log;
 
 /// Identifies this daemon to the LNS (`firmware` in the `version` message) and to CUPS
 /// (`package` in `update-info`). CUPS servers match update rules against this string, so

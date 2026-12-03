@@ -7,10 +7,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use chirpstack_api::gw;
-use log::{debug, error, info};
-use tokio::sync::mpsc;
+use log::{debug, error, info, warn};
+use tokio::sync::{Notify, mpsc};
 
-use crate::config::{Configuration, Lns};
+use crate::config::Configuration;
+use crate::credentials::{self, Category, FailureStreak, LoadFailure, Source};
+use crate::tls;
 
 pub mod discovery;
 pub mod downlink;
@@ -34,12 +36,29 @@ static ROUTER_CONFIG: LazyLock<RwLock<Option<router_config::RouterConfigState>>>
 /// Last MuxTime received from LNS (for RefTime echo).
 static LAST_MUX_TIME: LazyLock<RwLock<Option<f64>>> = LazyLock::new(|| RwLock::new(None));
 
-/// TC URI provided by CUPS (overrides conf.lns.server when set).
-static CUPS_TC_URI: LazyLock<RwLock<Option<String>>> = LazyLock::new(|| RwLock::new(None));
+/// Wakes the open LNS connection so that it closes and the connection loop reconnects.
+///
+/// `notify_waiters` stores no permit: a request made while no connection is waiting is
+/// dropped rather than closing the next connection, which reads the current credentials
+/// and URI anyway. The connection loop registers its waiter before it reads them, so a
+/// request made while a connection is being set up is not lost.
+static RECONNECT: LazyLock<Notify> = LazyLock::new(Notify::new);
 
-/// Auth headers parsed from the TC credential blob provided by CUPS.
-static CUPS_TC_AUTH_HEADERS: LazyLock<RwLock<Vec<(String, String)>>> =
-    LazyLock::new(|| RwLock::new(Vec::new()));
+/// Why the last reconnect was requested, for the log line of the close.
+static RECONNECT_REASON: Mutex<Option<String>> = Mutex::new(None);
+
+/// Asks the open LNS connection to close (code 1000) so that the connection loop
+/// reconnects at once, with whatever credentials and URI are then in effect.
+pub(crate) fn request_reconnect(reason: &str) {
+    *RECONNECT_REASON.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason.to_string());
+    RECONNECT.notify_waiters();
+}
+
+/// Takes the stored reason. Also called when a connection starts waiting, so that a
+/// request nobody was waiting for is never reported for a later connection.
+pub(crate) fn take_reconnect_reason() -> Option<String> {
+    RECONNECT_REASON.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
 
 /// Whether context caching is enabled (concentratord backend only).
 pub(crate) static CONTEXT_CACHING_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -113,14 +132,6 @@ pub(crate) fn uplink_xtime(session: u8, context: &[u8]) -> i64 {
 static CONTEXT_CACHE: LazyLock<Mutex<HashMap<i64, (Vec<u8>, Instant)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-pub fn set_cups_tc_uri(uri: String) {
-    *CUPS_TC_URI.write().unwrap() = Some(uri);
-}
-
-pub fn set_cups_tc_auth_headers(headers: Vec<(String, String)>) {
-    *CUPS_TC_AUTH_HEADERS.write().unwrap() = headers;
-}
-
 /// Stores a context blob and returns the resulting number of cached entries.
 pub(crate) fn cache_context(xtime: i64, context: Vec<u8>) -> usize {
     let mut cache = CONTEXT_CACHE.lock().unwrap();
@@ -156,6 +167,7 @@ fn sweep_context_cache() {
 }
 
 pub async fn setup(conf: &Configuration) -> Result<()> {
+    credentials::prepare(conf);
     let gateway_id = crate::backend::get_gateway_id().await?;
     let conf = Arc::new(conf.clone());
 
@@ -182,7 +194,33 @@ pub async fn setup(conf: &Configuration) -> Result<()> {
     Ok(())
 }
 
+/// The discovery base: an explicit `discovery_endpoint`, otherwise the TC URI in use.
+fn discovery_base(conf: &Configuration, tc_uri: &str) -> String {
+    if !conf.lns.discovery_endpoint.is_empty() {
+        conf.lns.discovery_endpoint.clone()
+    } else {
+        tc_uri.to_string()
+    }
+}
+
+/// Records a failed attempt with a CUPS-provided set, and warns once when it looks like the
+/// set is the problem.
+fn note_failure(streak: &mut FailureStreak, tc: &credentials::CredSet, conf: &Configuration, err: &anyhow::Error) {
+    if tc.source != Source::Cups || !credentials::tls_or_auth_failure(err) {
+        return;
+    }
+    if let Some(generation) = tc.generation
+        && streak.failed(generation)
+    {
+        warn!(
+            "{}",
+            credentials::streak_warning("LNS connection attempts", tc, &conf.cups.credentials_dir)
+        );
+    }
+}
+
 async fn connection_loop(conf: Arc<Configuration>, gateway_id: String) {
+    let mut streak = FailureStreak::default();
     loop {
         // Increment session counter on each connection attempt.
         {
@@ -190,68 +228,83 @@ async fn connection_loop(conf: Arc<Configuration>, gateway_id: String) {
             *session = session.wrapping_add(1);
         }
 
+        // Wait for reconnect requests from here on, before the set is read: a CUPS commit
+        // that lands while this attempt is being set up then closes the connection
+        // instead of leaving it on the old set.
+        let notified = RECONNECT.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        take_reconnect_reason();
+
+        let tc = credentials::effective(&conf, Category::Tc);
+        let loaded = tc.token_headers().and_then(|headers| {
+            let elements = tc.tls_elements()?;
+            let built = tls::client_config(&elements, tls::Fallback::SystemRoots)?;
+            Ok((headers, built))
+        });
+        let (auth_headers, built) = match loaded {
+            Ok(loaded) => loaded,
+            Err(e) => {
+                let e = e.context(LoadFailure(Category::Tc));
+                error!("{:#}", e);
+                note_failure(&mut streak, &tc, &conf, &e);
+                tokio::time::sleep(conf.lns.reconnect_interval).await;
+                continue;
+            }
+        };
+        info!("LNS credentials {}", tc.summary(&built.summary));
+        let tls_connector = Arc::new(built.config);
+
         // Resolve the MUXS URI via router discovery.
         // The BasicStation protocol always performs discovery first: the gateway
         // opens a WebSocket to <server>/router-info, sends {"router":"<id6>"},
         // and receives the actual MUXS WebSocket URI in response.
-        // Priority: explicit discovery_endpoint > lns.server > CUPS-provided TC URI.
-        let discovery_base = if !conf.lns.discovery_endpoint.is_empty() {
-            conf.lns.discovery_endpoint.clone()
-        } else if !conf.lns.server.is_empty() {
-            conf.lns.server.clone()
-        } else {
-            CUPS_TC_URI.read().unwrap().clone().unwrap_or_default()
-        };
-
-        let auth_headers = match parse_auth_token(&conf.lns) {
-            Ok(h) => h,
-            Err(_e) => {
-                error!("Failed to configure auth token: check tls_key config");
-                tokio::time::sleep(conf.lns.reconnect_interval).await;
-                continue;
-            }
-        };
-
-        let tls_connector = match websocket::build_tls_connector(&conf) {
-            Ok(c) => c,
-            Err(e) => {
-                error!("Failed to build TLS connector: {}", e);
-                tokio::time::sleep(conf.lns.reconnect_interval).await;
-                continue;
-            }
-        };
-
-        let muxs_uri = if !discovery_base.is_empty() {
-            info!("Performing router discovery, endpoint: {}", discovery_base);
-            match discovery::discover(&discovery_base, &gateway_id, &auth_headers, tls_connector.clone()).await {
-                Ok(uri) => {
-                    info!("Router discovery succeeded, muxs_uri: {}", uri);
-                    uri
-                }
-                Err(e) => {
-                    error!("Router discovery failed: {}", e);
-                    tokio::time::sleep(conf.lns.reconnect_interval).await;
-                    continue;
-                }
-            }
-        } else {
-            String::new()
-        };
-
-        if muxs_uri.is_empty() {
+        let discovery_base = discovery_base(&conf, &tc.uri);
+        if discovery_base.is_empty() {
             error!("No LNS server URI configured");
             tokio::time::sleep(conf.lns.reconnect_interval).await;
             continue;
         }
 
+        info!("Performing router discovery, endpoint: {}", discovery_base);
+        let muxs_uri = match discovery::discover(&discovery_base, &gateway_id, &auth_headers, tls_connector.clone()).await {
+            Ok(uri) => {
+                info!("Router discovery succeeded, muxs_uri: {}", uri);
+                uri
+            }
+            Err(e) => {
+                error!("Router discovery failed: {}", e);
+                note_failure(&mut streak, &tc, &conf, &e);
+                tokio::time::sleep(conf.lns.reconnect_interval).await;
+                continue;
+            }
+        };
+
         info!("Connecting to LNS, uri: {}", muxs_uri);
 
-        match websocket::run(&conf, &muxs_uri, &gateway_id, &auth_headers).await {
+        let mut version_sent = false;
+        let result = websocket::run(
+            &conf,
+            &muxs_uri,
+            &gateway_id,
+            &auth_headers,
+            tls_connector,
+            notified.as_mut(),
+            &mut version_sent,
+        )
+        .await;
+        if version_sent {
+            streak.succeeded();
+        }
+        match result {
             Ok(()) => {
                 info!("WebSocket connection closed");
             }
             Err(e) => {
                 error!("WebSocket connection error: {}", e);
+                if !version_sent {
+                    note_failure(&mut streak, &tc, &conf, &e);
+                }
             }
         }
 
@@ -375,36 +428,43 @@ pub fn send_ws_message(msg: String) -> Result<()> {
     Ok(())
 }
 
-/// Parse auth token headers from the tls_key file.
-///
-/// In BasicStation's token auth mode (tls_cert empty, tls_key set), the tls_key
-/// file contains HTTP headers (e.g. "Authorization: Bearer <token>") that are
-/// sent on both discovery and WebSocket requests.
-///
-/// Returns a vec of (header_name, header_value) pairs.
-fn parse_auth_token(lns: &Lns) -> Result<Vec<(String, String)>> {
-    // Config-based token auth: tls_cert empty, tls_key set.
-    // tls_key file contains just the raw API key (no "Bearer " prefix).
-    if lns.tls_cert.is_empty() && !lns.tls_key.is_empty() {
-        let token = std::fs::read_to_string(&lns.tls_key)?.trim().to_string();
-        debug!("Using config-based auth token from {}", lns.tls_key);
-        return Ok(vec![(
-            "Authorization".to_string(),
-            format!("Bearer {}", token),
-        )]);
-    }
-
-    // CUPS-provided auth headers (parsed from the TC credential blob).
-    let headers = CUPS_TC_AUTH_HEADERS.read().unwrap().clone();
-    if !headers.is_empty() {
-        debug!("Using CUPS-provided TC auth headers");
-    }
-    Ok(headers)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_base_rules() {
+        let mut conf = Configuration::default();
+        conf.lns.server = "wss://configured:8887".into();
+        // The TC URI in use: the configured one, or the one CUPS committed.
+        assert_eq!(discovery_base(&conf, "wss://configured:8887"), "wss://configured:8887");
+        assert_eq!(discovery_base(&conf, "wss://from-cups:8887"), "wss://from-cups:8887");
+        // An explicit discovery endpoint wins over either.
+        conf.lns.discovery_endpoint = "wss://discovery:8887".into();
+        assert_eq!(discovery_base(&conf, "wss://configured:8887"), "wss://discovery:8887");
+        assert_eq!(discovery_base(&conf, "wss://from-cups:8887"), "wss://discovery:8887");
+    }
+
+    #[tokio::test]
+    async fn refused_lns_connection_does_not_count() {
+        // A port that nothing listens on: bind it, note it, release it.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let config = tls::client_config(&tls::Elements::default(), tls::Fallback::BundledRoots)
+            .unwrap()
+            .config;
+        let Err(err) = tokio_tungstenite::connect_async_tls_with_config(
+            format!("wss://127.0.0.1:{}/router-info", port),
+            None,
+            false,
+            Some(tokio_tungstenite::Connector::Rustls(Arc::new(config))),
+        )
+        .await
+        else {
+            panic!("connected to a port nothing listens on");
+        };
+        let err = anyhow::Error::new(err).context("Router discovery");
+        assert!(!credentials::tls_or_auth_failure(&err), "{:#}", err);
+    }
 
     // -----------------------------------------------------------------------
     // Helpers

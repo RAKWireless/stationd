@@ -26,9 +26,9 @@ This is a Rust implementation of the [LoRa Basics Station](https://github.com/lo
   - Dynamic channel plan configuration via `router_config`
 - **CUPS Protocol**: HTTPS-based credential and configuration management
   - Periodic update checks with configurable intervals
-  - Credential persistence and CRC32 tracking
-  - URI and credential updates from server
-- **Authentication**: TLS server auth, mutual TLS, and token-based auth
+  - URI and credential updates from the server, validated, then applied in one atomic step with the previous set kept as a backup
+  - CRCs reported as Basic Station does, so credential rotations converge
+- **Authentication**: TLS server auth, mutual TLS, and token-based auth; certificates and keys in PEM or DER
 - **CRC filtering**: Configurable forwarding of ok/invalid/missing CRC frames
 - **Dual backend**: ChirpStack Concentratord (ZMQ) or Semtech UDP Packet Forwarder, selectable via config
 - **Context caching** (concentratord): optionally caches the full `rx_info.context` blob on uplink and restores it verbatim on the matching downlink
@@ -250,6 +250,45 @@ Environment variables can be substituted in the config file using `${VAR_NAME}` 
 | Mutual TLS | CA cert | Client cert | Client key | Both sides verified |
 | Token Auth | CA cert | - | Auth token file | TLS + Authorization header |
 
+The same modes apply to `[lns]` and `[cups]`.
+
+- **PEM or DER.** Certificates and keys may be either; the format is read from the content, not the file name. Keys may be PKCS#8, SEC1 (EC) or PKCS#1 (RSA). A certificate file may hold several certificates: PEM sections, or DER certificates one after the other.
+- **The trust file is the only anchor.** When `ca_cert` is set, the server's certificate must chain to a certificate in it. The system's root certificates (LNS), or the roots built into stationd (CUPS), are used only when no `ca_cert` is set. 0.4.0 added `ca_cert` to the system roots: a deployment whose server chains to a public CA while a different `ca_cert` is configured must remove or fix `ca_cert`.
+- **Bad files stop the attempt.** A file that is set but can't be read, or holds no usable certificate or key, stops that connection attempt with an error naming the file. The next attempt follows `reconnect_interval` (LNS) or `resync_interval` (CUPS).
+- **Token.** Without `tls_cert`, `tls_key` holds a bare token, sent as `Authorization: Bearer <token>`.
+
+The log shows where each connection's credentials come from and how they are encoded, never the key itself, for example `LNS credentials from config: trust=der (1 cert), cert=der, key=der sec1; URI from config`.
+
+### CUPS-provided credentials
+
+With CUPS enabled, the server can send new credentials and URIs for the LNS ("TC") and for CUPS itself. stationd checks each set before storing it: the certificates and key must parse and fit together, or the token must be an HTTP header line. A set that fails is not stored, and the check counts as failed, so it is retried at `resync_interval`.
+
+**Precedence.** Once CUPS has delivered a set for a category, it is used instead of the config files, which remain the bootstrap set. A URI from CUPS replaces the configured one: the TC URI replaces `lns.server`, and the CUPS URI replaces `cups.server`. An explicit `lns.discovery_endpoint` still sets the discovery URL. Nothing in `credentials_dir` is used while `cups.enabled` is false. After a TC update, the LNS connection is closed and reopened with the new set.
+
+**Layout.** In `cups.credentials_dir`:
+
+| Path | What |
+|---|---|
+| `tc.current`, `cups.current` | One line: the number of the generation in use. Missing: the config files are used |
+| `tc.d/<n>/tc.trust`, `tc.crt`, `tc.key`, `tc.uri` | Generation `n` of the TC set, as the server sent it: DER certificates and key, or the token's header line in `tc.key`. An empty file means the element is absent |
+| `cups.d/<n>/cups.trust`, `cups.crt`, `cups.key`, `cups.uri` | The same for CUPS |
+| `tc.cred.imported`, `cups.cred.imported`, `tc.uri.imported` | The files of 0.4.0 and earlier, after their import |
+
+Folders are `0700` and files `0600`. Each category keeps the generation in use and the one before it.
+
+**Commits.** A new set is written as a complete generation folder and synced; then `<category>.current` is replaced in one atomic rename. A running stationd therefore uses either the old set or the new one, never a mix. If the gateway loses power around a commit, it comes back with the old or the new set, each complete. That relies on the filesystem honouring sync and rename, and it has not been tested by cutting power on OpenWrt's overlay filesystem.
+
+**When a CUPS-provided set fails.** stationd never switches sets by itself. When 3 connection attempts in a row fail at TLS or authentication with a CUPS-provided set (the set can't be loaded, the handshake fails, or the server answers 401 or 403), it logs one warning naming the generation in use and the commands below. DNS, connection and timeout failures don't count: they say nothing about the set. To recover:
+
+1. Correct the CUPS server, or stop it from offering the bad set. As long as it offers the set, it delivers it again at the next CUPS check, whatever you restore here.
+2. Restore the previous generation with `echo <n> > <credentials_dir>/tc.current` (or `cups.current`), or return to the config files with `rm <credentials_dir>/tc.current`.
+
+Both take effect at the next connection attempt, without a restart.
+
+**Upgrading from 0.4.0.** 0.4.0 saved CUPS deliveries as `tc.cred`, `cups.cred` and `tc.uri`, but never used the X.509 credentials in them. At its first start, stationd imports them as a generation and renames them with an `.imported` suffix; from then on they are used. A file that doesn't parse is left in place with a warning, and the config files stay in use. If a `.current` file already exists but is damaged, nothing is imported or renamed, and an error names the file.
+
+**Firmware updates** sent by CUPS are logged and ignored. The CRCs of `sig_keys` are still reported.
+
 ## Testing
 
 Example utilities for testing without real hardware are in `examples/`. See [`examples/README.md`](examples/README.md) for details:
@@ -361,6 +400,11 @@ src/
 ├── config.rs               # TOML configuration structures
 ├── logging.rs              # stdout/syslog setup
 ├── metadata.rs             # Gateway metadata collection
+├── tls.rs                  # PEM/DER parsing, rustls client configuration
+├── credentials/
+│   ├── mod.rs              # Credential set and URI in effect, CRCs, failure warning
+│   ├── blob.rs             # CUPS credential blob split, token header, CRC
+│   └── store.rs            # Generation folders, atomic commit, recovery, 0.4.0 import
 ├── backend/
 │   ├── mod.rs              # Backend trait, dispatch, and setup
 │   ├── concentratord.rs    # ZMQ event/command sockets
@@ -377,9 +421,8 @@ src/
 │   ├── downlink.rs         # Downlink frame conversion
 │   └── timesync.rs         # Time synchronization
 ├── cups/
-│   ├── mod.rs              # CUPS update loop
-│   ├── client.rs           # HTTPS client and response parser
-│   └── credentials.rs      # Credential management
+│   ├── mod.rs              # CUPS update loop, validation and commit of updates
+│   └── client.rs           # HTTPS client and response parser
 └── cmd/
     ├── mod.rs
     └── configfile.rs        # Config template generator
@@ -439,7 +482,8 @@ The LuCI app (`luci-app-stationd`) provides a web UI under **RAK → Basics Stat
 
 ## Security Considerations
 
-- **Credential file permissions**: CUPS-persisted credentials (private keys, tokens) are written with mode `0600`. Ensure the configuration and credentials directories are only readable by the service user.
+- **Credential file permissions**: CUPS-provided credentials (private keys, tokens) are written with mode `0600`, in folders created with mode `0700`. Ensure the configuration and credentials directories are only readable by the service user.
+- **Trust anchors**: a configured or CUPS-provided trust file is the only trust anchor for its connection; see [Authentication Modes](#authentication-modes).
 - **Semtech UDP trust model**: The UDP backend accepts packets from any local sender. It is designed for co-located processes on the same host. Do not expose the UDP bind port to untrusted networks.
 - **OpenWrt UCI input**: UCI values are escaped before TOML interpolation, but operators should avoid setting configuration via untrusted input sources.
 - **TLS authentication**: Production deployments should use mutual TLS or token-based auth. Plain WebSocket (`ws://`) should only be used for development.

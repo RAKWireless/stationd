@@ -33,7 +33,8 @@ This document is aimed at developers who want to understand, maintain, or extend
    - [src/lns/timesync.rs](#srclnstimesyncrs)
    - [src/cups/mod.rs](#srccupsmodrs)
    - [src/cups/client.rs](#srccupsclientrs)
-   - [src/cups/credentials.rs](#srccupscredentialsrs)
+   - [src/tls.rs](#srctlsrs)
+   - [src/credentials/](#srccredentials)
    - [src/cmd/configfile.rs](#srccmdconfigfilers)
    - [examples/fake\_concentratord.rs](#examplesfake_concentratordrs)
    - [examples/load\_test.rs](#examplesload_testrs)
@@ -87,7 +88,8 @@ Vertical dependencies:
 - `main.rs` owns startup and wires the layers together.
 - `backend` handles hardware I/O and speaks the internal `gw::*` protobuf types from `chirpstack_api`.
 - `lns` translates those protobuf types to/from BasicStation JSON and manages the WebSocket connection.
-- `cups` handles remote credential and URI updates, pushing results into `lns` globals.
+- `cups` handles remote credential and URI updates: it validates what the server sends and commits it to the credential store in `credentials/`, which the LNS connection loop reads on every attempt.
+- `credentials` and `tls` are shared by `lns` and `cups`: which set and URI are in effect, and how they become a rustls configuration.
 - `metadata` and `config` are shared utilities used across layers.
 
 ### Concurrency Model
@@ -107,7 +109,8 @@ Shared state between tasks is coordinated with:
 
 - **`std::sync::LazyLock`** — zero-cost lazy initialization of global state.
 - **`tokio::sync::RwLock`** — shared data read frequently, written rarely (router config, gateway ID, session counter).
-- **`std::sync::Mutex`** — wraps the ZMQ command socket, which must be accessed from a single thread at a time.
+- **`std::sync::Mutex`** — wraps the ZMQ command socket, which must be accessed from a single thread at a time. Another, `credentials::store::STORE_LOCK`, serialises every access to the CUPS credential store.
+- **`tokio::sync::Notify`** — `lns::request_reconnect(reason)` asks the open LNS connection to close (code 1000) so that the loop reconnects, for example after a TC update from CUPS.
 - **`tokio::sync::mpsc::unbounded_channel`** — decouples uplink/downlink producers from the WebSocket writer.
 
 Blocking operations (ZMQ receive, which is not async-native) are offloaded via `tokio::task::spawn_blocking` so they don't starve the async runtime.
@@ -150,7 +153,7 @@ Conditional compilation is handled with `#[cfg(feature = "concentratord")]` guar
 The entry point. Responsibilities:
 
 1. **CLI parsing** via `clap` derive macros. `--config` accepts a `Vec<String>` so multiple TOML files can be merged. The only subcommand is `configfile`, which prints a configuration template and exits.
-2. **Initialization sequence**: `metadata::setup` → `backend::setup` → `lns::setup` → `cups::setup`. The order matters: the backend must be ready before LNS, and LNS must be initialized before CUPS can push a new TC URI into it.
+2. **Initialization sequence**: `metadata::setup` → `backend::setup` → `lns::setup` → `cups::setup`. The backend must be ready before LNS. `lns::setup` and `cups::setup` both start with `credentials::prepare()`, which recovers the credential store after a crash and imports 0.4.0's files, once per process; whichever runs first does it.
 3. **Syslog retry loop**: `logging::setup` can fail transiently when the system logger hasn't started yet (common on embedded systems). The code retries every second rather than crashing.
 4. **Signal handling**: After all tasks are spawned, the main thread blocks on `SIGINT`/`SIGTERM`. There is no cleanup; all tasks simply stop when the process exits.
 
@@ -288,17 +291,17 @@ The connection manager for the BasicStation LNS protocol. It holds the most glob
 | `SESSION_COUNTER` | `RwLock<u8>` | Incremented on each reconnect; embedded in `xtime` |
 | `ROUTER_CONFIG` | `RwLock<Option<RouterConfigState>>` | DR table from the LNS |
 | `LAST_MUX_TIME` | `RwLock<Option<f64>>` | Last `MuxTime` echo value |
-| `CUPS_TC_URI` | `RwLock<Option<String>>` | TC URI pushed by CUPS |
-| `CUPS_TC_AUTH_HEADERS` | `RwLock<Vec<(String, String)>>` | Auth headers pushed by CUPS |
+| `RECONNECT` | `Notify` | Wakes the open connection so that it closes and reconnects |
+| `RECONNECT_REASON` | `Mutex<Option<String>>` | Why, for the close's log line |
 
 **Connection loop logic**:
 1. Increment `SESSION_COUNTER`.
-2. Determine the WebSocket endpoint: prefer `CUPS_TC_URI` if CUPS has provided one; fall back to `discovery_endpoint` or `conf.lns.server`.
-3. Detect token auth mode: if `tls_cert` is empty but `tls_key` is non-empty, read `tls_key` as a raw Bearer token and build an `Authorization` header.
-4. If a discovery endpoint is configured, run router discovery to resolve the actual MUXS WebSocket URI.
+2. Register a reconnect waiter (`RECONNECT.notified()`, enabled) and drop any stale reason. This happens before the credentials are read, so a CUPS commit that lands while the connection is being set up still closes it.
+3. Read the TC set in effect with `credentials::effective(&conf, Category::Tc)`: the CUPS-provided generation if one is committed, otherwise the config files. Build the token headers and one rustls configuration with `tls::client_config`, and log their source and encodings.
+4. Run router discovery against `discovery_endpoint`, or else the TC URI in effect (`discovery_base`), to resolve the MUXS WebSocket URI.
 5. Connect and run the WebSocket session. On disconnect, wait `reconnect_interval` and loop.
 
-**Auth token vs mutual TLS**: The decision between auth modes is made here based on which config fields are populated. This is documented in the README authentication table.
+**Failure streak**: while the set comes from CUPS, a `FailureStreak` counts attempts that fail at TLS or authentication (`credentials::tls_or_auth_failure`: the set can't be loaded, a rustls error, or HTTP 401/403). Other failures leave the count alone; sending the `version` message resets it. At 3 it logs one warning with the restore commands.
 
 ### src/lns/websocket.rs
 
@@ -318,7 +321,9 @@ Manages a single WebSocket session lifetime.
 
 **Write task**: a separate Tokio task drains the `WS_SENDER` channel and writes messages to the socket. Decoupling reads from writes prevents a slow write from blocking uplink handling.
 
-**TLS connector** (`build_tls_connector`): loads system root certificates via `rustls-native-certs`, optionally appends a custom CA from config, and optionally loads a client certificate + key for mutual TLS. PEM parsing uses `rustls_pki_types::CertificateDer::pem_slice_iter` and `PrivateKeyDer::from_pem_slice` directly (the `PemObject` trait from `rustls-pki-types`).
+**TLS**: `run()` takes the rustls configuration the connection loop built, the same one discovery used.
+
+**Reconnect requests**: the read loop selects on the next message and on the reconnect waiter. When the waiter fires, the writer task sends a Close frame with code 1000, `run()` returns `Ok`, and the connection loop reconnects with the credentials then in effect.
 
 ### src/lns/discovery.rs
 
@@ -416,17 +421,18 @@ When a `timesync` message arrives from the LNS:
 
 The CUPS (Configuration and Update Server) client loop. CUPS allows a central server to push new LNS URIs and TLS credentials to gateways without manual intervention.
 
-**Startup**: if `conf.cups.enabled`, previously persisted credentials are restored from disk (so a restart doesn't require an immediate CUPS round-trip). Then `update_loop` is spawned.
+**Startup**: if `conf.cups.enabled`, `credentials::prepare()` runs (if the LNS setup hasn't already), then `update_loop` is spawned. Nothing is restored into memory: every attempt reads the store.
 
-**Update loop**: calls `run_update()` periodically. On success, uses `conf.cups.oksync_interval` (default 24 hours) as the next wait. On failure, uses `conf.cups.resync_interval` (default 60 seconds) for faster retry.
+**Update loop**: calls `run_update()` periodically. On success, uses `conf.cups.oksync_interval` (default 24 hours) as the next wait. On failure, uses `conf.cups.resync_interval` (default 60 seconds) for faster retry. It keeps a `FailureStreak` for a CUPS-provided CUPS set, as the LNS loop does for TC.
 
-**`run_update()`**:
-1. Computes CRC32 of current CUPS credentials, TC credentials, and signature keys.
-2. POSTs to `{cups_server}/update-info` with the CRCs.
-3. If the server returns new credentials or a new TC URI, persists them to `conf.cups.credentials_dir`.
-4. Calls `lns::set_cups_tc_uri()` and `lns::set_cups_tc_auth_headers()` to inject the new values into the LNS connection loop. The next reconnect will use them.
+**`run_update()`** (public, so that `tests/cups_update.rs` can drive single cycles):
+1. Reads the CUPS and TC sets in effect with `credentials::effective()`.
+2. POSTs to `{cups uri in effect}/update-info` with the URIs in effect, the CRCs of the sets in effect (`CredSet::crc`), and the `sig_keys` CRCs.
+3. For each category the server sent something for: splits the blob (`credentials::blob::split`), validates it (`credentials::validate`: the certificates and key parse and rustls accepts them, or the token is a header line), then commits it with `store::commit`. A category that fails is not written at all, URI included, and the exchange returns an error so that it is retried at `resync_interval`.
+4. After a TC commit, calls `lns::request_reconnect()`.
+5. Logs and ignores an update payload and its signature.
 
-The CRC-based diff prevents unnecessary credential rotation when nothing has changed.
+Because the reported CRC is computed over the committed bytes, a delivered set is reported with the CRC of the blob the server sent, and the server stops resending it.
 
 ### src/cups/client.rs
 
@@ -447,22 +453,42 @@ Implements the CUPS HTTP protocol.
 
 All lengths are little-endian. A length of zero means the field is absent (no update for that item). The binary parser uses a cursor-style index into a `Vec<u8>`, advancing manually after each field.
 
-**TLS client**: `build_client()` mirrors `websocket::build_tls_connector()` for the HTTP side, using `reqwest` with `rustls` backend, supporting the same CA cert / mutual TLS / token auth modes as the LNS connection.
+**TLS client**: `build_client()` builds the rustls configuration with `tls::client_config` (bundled roots as the fallback) and hands it to reqwest with `use_preconfigured_tls`. reqwest accepts only a `rustls::ClientConfig` by value, of the rustls version it links; anything else fails every request at runtime. In token mode the header goes in `default_headers`.
 
-### src/cups/credentials.rs
+### src/tls.rs
 
-Low-level credential management for CUPS.
+Turns credential bytes into rustls objects, and those into a `rustls::ClientConfig`. Nothing in it knows about the LNS or CUPS.
 
-**CRC computation**: `compute_cred_crc()` concatenates the raw bytes of certificate files and hashes with `crc32fast`. This matches what the CUPS server expects.
+- **Format detection** is by content: PEM if the data holds a `-----BEGIN ` marker (a text header before it is fine), DER otherwise.
+- **Certificates**: every `CERTIFICATE` section of a PEM file, or concatenated DER certificates, each measured with `der_element_len` (short, `0x81` and `0x82` length forms). Zero certificates is an error.
+- **Keys**: PKCS#8, SEC1 or PKCS#1, in PEM or DER. A DER key must end where its outer SEQUENCE ends.
+- **Root store**: exactly the trust file's certificates when there is one; otherwise the system roots (LNS) or `webpki-roots` (CUPS).
+- **Errors** name the element and never carry its bytes: library errors are reduced to their kind first.
 
-**DER blob parsing** (`parse_token_from_cred`): the CUPS TC credential blob is a concatenation of DER-encoded items:
-1. Trust anchor (CA certificate) — a DER `SEQUENCE`.
-2. Either a client certificate (another DER `SEQUENCE`) or a 4-byte zero sentinel `0x00000000`, which signals token-based authentication.
-3. Either a private key (DER `SEQUENCE`) or a raw HTTP header line `"Name: Value\r\n"`.
+### src/credentials/
 
-`asn1_seq_total_len()` parses the DER length field, supporting both short-form (1 byte) and the long-form 2-byte variant (`0x82` prefix) used by BasicStation.
+Which credentials and URIs are in effect, and the store of CUPS-provided ones.
 
-**Persistence**: `save_uri()` and `save_credentials()` write to files under `credentials_dir`. The directory is created if it does not exist.
+- **`mod.rs`**: `effective(conf, cat)` returns a `CredSet` with the bytes of trust, certificate and key, their source (config or CUPS, with the generation) and the URI. A committed CUPS set wins over the config files; the URI is decided on its own. `CredSet::crc()` chains CRC32 over the three elements with 4 zero bytes for a missing one, as Basic Station does. Also `validate`, `prepare`, `FailureStreak`, `tls_or_auth_failure` and the warning text.
+- **`blob.rs`**: `split()` reads a CUPS credential blob (trust; certificate or 4 zero bytes; key or token header line) and refuses any length it can't follow before anything is stored.
+- **`store.rs`**: per category, numbered generation folders `<cat>.d/<n>/` with Basic Station's file names, and the pointer `<cat>.current`.
+
+**Commit protocol** (`store::commit`, under `STORE_LOCK`):
+
+1. Write the new folder's four files (`0600`) and sync each, then the folder (`0700`) and `<cat>.d`.
+2. Write and sync `<cat>.current.tmp`, then rename it over `<cat>.current`. This rename is the only commit point: no file of a set in use is ever rewritten.
+3. Sync `credentials_dir`. Only if that succeeds, prune to the new generation and the one below it. If it fails, nothing is removed, because a power cut could still bring the old pointer back.
+
+| Failure at | Set in use | Left behind |
+|---|---|---|
+| any step before the rename | previous | nothing: the new folder and `.tmp` are removed |
+| the directory sync after the rename | new | every folder, until a later sync succeeds |
+| pruning | new | old folders, pruned at the next commit or start |
+| a crash at any point | one complete generation | `recover` at startup removes `.tmp` and the folders a finished commit would have removed, after syncing the directory |
+
+The unit tests inject a failure at each step (`store::fail_at`, test builds only) and build each crash state on disk. They show the protocol's states. Which pointer survives a power cut depends on the filesystem honouring `fsync` and an atomic `rename`, which has not been tested on OpenWrt's overlay.
+
+A damaged pointer (not a number, or naming a missing or incomplete folder) makes `effective()` fall back to the config files with an error, and makes `recover` and `import_legacy` leave every folder and legacy file untouched for the operator. `import_legacy` renames 0.4.0's `tc.cred`, `cups.cred` and `tc.uri` to `*.imported` only after committing them, or after validating an existing current generation.
 
 ### src/cmd/configfile.rs
 
@@ -614,7 +640,10 @@ Current test coverage by file:
 | `lns/discovery.rs` | ID6 conversion for valid and invalid gateway IDs |
 | `lns/uplink.rs` | EUI little-endian to string conversion |
 | `backend/semtech_udp/structs.rs` | 15 cases: LoRa/FSK packet parsing, GPS time, fine timestamp, downlink timing modes |
-| `cups/client.rs` | Binary response parsing: empty response, response with URIs |
+| `cups/client.rs` | Binary response parsing; the URIs reported in `update-info`; the client built from DER and token sets |
+| `tls.rs` | PEM and DER certificates and keys, trailing bytes, malformed PEM, the trust-anchor rule, errors without key material |
+| `credentials/` | Blob splitting and CRCs; the store's commit under injected failures, crash recovery, legacy import, file modes; the set in effect; failure classification and the warning |
+| `tests/cups_update.rs` | In-process CUPS cycles against `FakeCups`: rotation by client certificate fingerprint, URI redirect, CRC convergence, token sets, real-error classification, no credential material in the logs |
 
 **Integration testing** uses `examples/fake_concentratord.rs` as a hardware mock. Point a running `stationd` instance at it to test the full uplink/downlink flow without physical hardware.
 

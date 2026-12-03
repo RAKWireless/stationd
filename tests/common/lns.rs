@@ -40,6 +40,8 @@ struct Shared {
     discoveries: u32,
     connections: u32,
     handshake_failures: u32,
+    /// Fingerprint of the client certificate on each MUXS connection, `None` without one.
+    client_certs: Vec<Option<String>>,
 }
 
 pub struct FakeLns {
@@ -70,6 +72,7 @@ impl FakeLns {
             discoveries: 0,
             connections: 0,
             handshake_failures: 0,
+            client_certs: Vec::new(),
         }));
         let changed = Arc::new(Notify::new());
         let scheme = if acceptor.is_some() { "wss" } else { "ws" };
@@ -90,7 +93,10 @@ impl FakeLns {
                     tokio::spawn(async move {
                         let result = match acceptor {
                             Some(acceptor) => match acceptor.accept(stream).await {
-                                Ok(tls) => serve(tls, peer, &uri, &shared, &changed).await,
+                                Ok(tls) => {
+                                    let client_cert = super::tls::peer_fingerprint(tls.get_ref().1);
+                                    serve(tls, peer, client_cert, &uri, &shared, &changed).await
+                                }
                                 Err(e) => {
                                     shared.lock().unwrap().handshake_failures += 1;
                                     println!("[LNS] TLS handshake with {} failed: {}", peer, e);
@@ -98,7 +104,7 @@ impl FakeLns {
                                     return;
                                 }
                             },
-                            None => serve(stream, peer, &uri, &shared, &changed).await,
+                            None => serve(stream, peer, None, &uri, &shared, &changed).await,
                         };
                         if let Err(e) = result {
                             println!("[LNS] connection from {} ended: {}", peer, e);
@@ -237,6 +243,12 @@ impl FakeLns {
         self.state().handshake_failures
     }
 
+    /// The client certificate fingerprint of each MUXS connection so far, in order;
+    /// `None` for a connection without one.
+    pub fn client_certs(&self) -> Vec<Option<String>> {
+        self.state().client_certs.clone()
+    }
+
     /// Empties the inbox.
     pub fn clear(&self) {
         self.state().inbox.clear();
@@ -247,7 +259,14 @@ fn msgtype_of(m: &Value) -> Option<&str> {
     m.get("msgtype").and_then(|v| v.as_str())
 }
 
-async fn serve<S>(stream: S, peer: SocketAddr, uri: &str, shared: &Arc<Mutex<Shared>>, changed: &Arc<Notify>) -> Result<()>
+async fn serve<S>(
+    stream: S,
+    peer: SocketAddr,
+    client_cert: Option<String>,
+    uri: &str,
+    shared: &Arc<Mutex<Shared>>,
+    changed: &Arc<Notify>,
+) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -282,14 +301,16 @@ where
         s.connections += 1;
         let id = s.connections;
         s.live = Some((id, tx));
+        s.client_certs.push(client_cert.clone());
         s.inbox.push_back(first.clone());
         (id, s.router_config.clone())
     };
     changed.notify_waiters();
     println!(
-        "[LNS] connection #{} from {}, {}: {}",
+        "[LNS] connection #{} from {}, client_cert={}, {}: {}",
         id,
         peer,
+        super::tls::short(client_cert.as_deref()),
         msgtype_of(&first).unwrap_or("?"),
         first.get("firmware").and_then(|v| v.as_str()).unwrap_or("")
     );
@@ -308,7 +329,15 @@ where
                             changed.notify_waiters();
                         }
                     }
-                    Some(Ok(Message::Close(_))) | None => return Ok(()),
+                    Some(Ok(Message::Close(frame))) => {
+                        println!(
+                            "[LNS] connection #{} closed by the forwarder, code {}",
+                            id,
+                            frame.map_or("none".to_string(), |f| u16::from(f.code).to_string())
+                        );
+                        return Ok(());
+                    }
+                    None => return Ok(()),
                     Some(Ok(_)) => {}
                     Some(Err(e)) => return Err(e.into()),
                 },

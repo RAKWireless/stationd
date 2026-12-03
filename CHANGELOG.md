@@ -2,6 +2,46 @@
 
 All notable changes to this project are documented here.
 
+## [Unreleased]
+
+### Changed
+- **A configured `ca_cert` is now the only trust anchor**, for the LNS and for CUPS, as in
+  Basic Station. Before, it was added to the system's root certificates, so any public CA
+  could vouch for the server. The system roots (LNS) or the roots built into stationd
+  (CUPS) are used only when no `ca_cert` is set. A deployment whose server chains to a
+  public CA while a different `ca_cert` is configured must remove or fix `ca_cert`.
+- **A TC URI delivered by CUPS now replaces `lns.server`.** Before, it was used only when
+  `lns.server` was empty. A CUPS server can therefore redirect a gateway whose `lns.server`
+  is set. An explicit `lns.discovery_endpoint` still sets the discovery URL.
+- **CUPS credentials saved by 0.4.0 are imported and used.** 0.4.0 saved the TC and CUPS
+  credentials CUPS sent (`tc.cred`, `cups.cred`, `tc.uri`) but never used X.509
+  credentials from them. At the first start they are imported into the new store and
+  renamed with an `.imported` suffix, and from then on they are used. A file that doesn't
+  parse is left in place with a warning.
+- **The CRCs reported to CUPS follow Basic Station's rule** (CRC32 chained over trust,
+  certificate and key, 4 zero bytes for a missing element), and cover the set actually in
+  use. `update-info` reports the CUPS and TC URIs in use rather than the configured ones.
+  The CRC of a set with a missing element (token mode, or no client certificate) changes
+  once, so a CUPS server may send that set again at the first check after the upgrade.
+
+### Added
+- **Credentials and URIs sent by CUPS are applied.** X.509 TC credentials, CUPS
+  credentials and the CUPS URI were saved but never used; now each set is validated,
+  committed in one atomic step as a numbered generation in `credentials_dir`, and used
+  for the next connection. After a TC update the LNS connection is reopened at once. The
+  previous generation is kept as a backup; README "CUPS-provided credentials" describes
+  the layout and how to restore it.
+- **Certificates and keys may be PEM or DER**, detected from the content. Keys may be
+  PKCS#8, SEC1 or PKCS#1. A file that can't be read or parsed now stops the connection
+  attempt with an error naming it, instead of being skipped silently.
+- **A warning after repeated failures with a CUPS-provided set.** When 3 connection
+  attempts in a row fail at TLS or authentication with a set from CUPS, the log says the
+  set may be the cause and gives the commands to restore the previous generation or return
+  to the config files. stationd never switches sets by itself.
+- The log names each connection's credential source and encodings, never key material.
+- `configfile` documents the trust rule, PEM/DER support and the credential store.
+- CUPS firmware updates are logged at warn level, with their size, and ignored as before.
+
 ## [0.4.0] — 2026-12-02
 
 ### Changed

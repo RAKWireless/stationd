@@ -69,3 +69,21 @@ pub fn client_config(ca: &Path, client: Option<(&Path, &Path)>) -> Result<Arc<ru
     };
     Ok(Arc::new(config))
 }
+
+/// Hex SHA-256 of a certificate's DER: how the fakes record which client certificate a
+/// connection presented.
+pub fn fingerprint(cert: &[u8]) -> String {
+    hex::encode(ring::digest::digest(&ring::digest::SHA256, cert))
+}
+
+/// The fingerprint of the first certificate a TLS client presented, if any.
+pub fn peer_fingerprint(conn: &rustls::ServerConnection) -> Option<String> {
+    conn.peer_certificates()
+        .and_then(|certs| certs.first())
+        .map(|cert| fingerprint(cert))
+}
+
+/// The first 16 hex digits of a fingerprint, or `none`, for log lines.
+pub fn short(fingerprint: Option<&str>) -> &str {
+    fingerprint.map(|f| &f[..16.min(f.len())]).unwrap_or("none")
+}

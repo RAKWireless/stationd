@@ -124,10 +124,20 @@ pub struct Options {
     pub deliver: Deliver,
 }
 
+/// One `update-info` request as the fake saw it.
+#[derive(Debug, Clone)]
+pub struct Recorded {
+    pub body: Value,
+    /// Fingerprint of the client certificate the connection presented, if any.
+    pub client_cert: Option<String>,
+    /// The sections sent back, as in the `delivered=[…]` log field.
+    pub delivered: Vec<&'static str>,
+}
+
 struct Shared {
     offer: Response,
     deliver: Deliver,
-    requests: Vec<Value>,
+    requests: Vec<Recorded>,
 }
 
 pub struct FakeCups {
@@ -160,13 +170,16 @@ impl FakeCups {
                     tokio::spawn(async move {
                         let result = match acceptor {
                             Some(acceptor) => match acceptor.accept(stream).await {
-                                Ok(tls) => serve(tls, &shared).await,
+                                Ok(tls) => {
+                                    let client_cert = super::tls::peer_fingerprint(tls.get_ref().1);
+                                    serve(tls, client_cert, &shared).await
+                                }
                                 Err(e) => {
                                     println!("[CUPS] TLS handshake with {} failed: {}", peer, e);
                                     return;
                                 }
                             },
-                            None => serve(stream, &shared).await,
+                            None => serve(stream, None, &shared).await,
                         };
                         if let Err(e) = result {
                             println!("[CUPS] request from {} failed: {:#}", peer, e);
@@ -188,6 +201,18 @@ impl FakeCups {
 
     /// The JSON bodies of the `update-info` requests received so far.
     pub fn requests(&self) -> Vec<Value> {
+        self.shared
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .map(|r| r.body.clone())
+            .collect()
+    }
+
+    /// Every `update-info` request received so far, with the client certificate presented
+    /// and the sections delivered.
+    pub fn recorded(&self) -> Vec<Recorded> {
         self.shared.lock().unwrap().requests.clone()
     }
 
@@ -239,7 +264,7 @@ fn select(offer: &Response, deliver: Deliver, request: &Value) -> (Response, Vec
     (out, names)
 }
 
-async fn serve<S>(mut stream: S, shared: &Arc<Mutex<Shared>>) -> Result<()>
+async fn serve<S>(mut stream: S, client_cert: Option<String>, shared: &Arc<Mutex<Shared>>) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -285,13 +310,19 @@ where
         let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
         let (response, names) = {
             let mut s = shared.lock().unwrap();
-            s.requests.push(request.clone());
-            select(&s.offer, s.deliver, &request)
+            let (response, names) = select(&s.offer, s.deliver, &request);
+            s.requests.push(Recorded {
+                body: request.clone(),
+                client_cert: client_cert.clone(),
+                delivered: names.clone(),
+            });
+            (response, names)
         };
         let payload = encode(&response)?;
         println!(
-            "[CUPS] update-info router={} cupsUri={} tcUri={} cupsCredCrc=0x{:08x} tcCredCrc=0x{:08x} keys={} -> delivered=[{}] bytes={}",
+            "[CUPS] update-info router={} client_cert={} cupsUri={} tcUri={} cupsCredCrc=0x{:08x} tcCredCrc=0x{:08x} keys={} -> delivered=[{}] bytes={}",
             request.get("router").and_then(|v| v.as_str()).unwrap_or(""),
+            super::tls::short(client_cert.as_deref()),
             request.get("cupsUri").and_then(|v| v.as_str()).unwrap_or(""),
             request.get("tcUri").and_then(|v| v.as_str()).unwrap_or(""),
             request.get("cupsCredCrc").and_then(|v| v.as_u64()).unwrap_or(0),

@@ -58,7 +58,9 @@ change.
 | `src/lns/timesync.rs` | GPS time-sync request/response handling |
 | `src/backend/concentratord.rs` | ZMQ event/command sockets |
 | `src/backend/semtech_udp/mod.rs` | Semtech UDP packet forwarder backend |
-| `src/cups/mod.rs` | CUPS update loop (HTTPS, credential persistence) |
+| `src/cups/mod.rs` | CUPS update loop: reports the sets in use, validates and commits updates |
+| `src/tls.rs` | PEM/DER credential parsing and the rustls client config shared by LNS, discovery and CUPS |
+| `src/credentials/` | The credential set and URI in effect (`effective()`), the CUPS credential store (generation folders + atomic pointer), CRCs |
 | `src/metadata.rs` | Static and command-sourced gateway metadata attached to uplinks |
 | `openwrt/stationd/files/stationd.sh` | UCI → TOML config generator; called by the init script on every start/reload |
 | `openwrt/stationd/files/stationd.config` | Default UCI config template installed to `/etc/config/stationd` |

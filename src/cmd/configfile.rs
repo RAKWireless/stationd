@@ -1,8 +1,10 @@
+use anyhow::Result;
 use handlebars::Handlebars;
 
 use crate::config::Configuration;
 
-pub fn run(config: &Configuration) {
+/// The example configuration, with the values of `config` filled in.
+pub fn render(config: &Configuration) -> Result<String> {
     let template = r#"
 # Logging settings.
 [logging]
@@ -89,6 +91,8 @@ pub fn run(config: &Configuration) {
   # Used as the initial endpoint for router discovery (/router-info).
   # The actual WebSocket connection target (MUXS URI) is returned by the
   # discovery response. Example: wss://lns.example.com:8887
+  #
+  # With CUPS enabled, a TC URI delivered by CUPS replaces it once committed.
   server="{{ lns.server }}"
 
   # Discovery endpoint (optional).
@@ -101,21 +105,22 @@ pub fn run(config: &Configuration) {
   # Reconnection interval after disconnect.
   reconnect_interval="{{ lns.reconnect_interval }}"
 
-  # CA certificate file (optional).
+  # CA certificate file (optional), PEM or DER.
   #
-  # Use this when the server uses a self-signed certificate or a CA
-  # not trusted by the system.
+  # When set, it is the only trust anchor: the server's certificate must
+  # chain to one of its certificates. Without it, the system's root
+  # certificates are used.
   ca_cert="{{ lns.ca_cert }}"
 
-  # TLS client certificate file (optional).
+  # TLS client certificate file (optional), PEM or DER.
   #
   # For mutual TLS authentication.
   tls_cert="{{ lns.tls_cert }}"
 
-  # TLS client key file (optional).
+  # TLS client key file (optional), PEM or DER: PKCS#8, SEC1 or PKCS#1.
   #
-  # For mutual TLS authentication. Can also contain an authorization
-  # token for token-based authentication.
+  # For mutual TLS authentication. Without tls_cert, it holds a token
+  # instead, sent as "Authorization: Bearer <token>".
   tls_key="{{ lns.tls_key }}"
 
 
@@ -136,19 +141,29 @@ pub fn run(config: &Configuration) {
   # Update check interval when last check failed.
   resync_interval="{{ cups.resync_interval }}"
 
-  # CA certificate file (optional).
+  # CA certificate file (optional), PEM or DER.
+  #
+  # When set, it is the only trust anchor. Without it, the root
+  # certificates built into stationd are used.
   ca_cert="{{ cups.ca_cert }}"
 
-  # TLS client certificate file (optional).
+  # TLS client certificate file (optional), PEM or DER.
   tls_cert="{{ cups.tls_cert }}"
 
-  # TLS client key file (optional).
+  # TLS client key file (optional), PEM or DER. Without tls_cert, a token
+  # sent as "Authorization: Bearer <token>".
   tls_key="{{ cups.tls_key }}"
 
-  # Directory for persisted credentials.
+  # Directory for the credentials and URIs CUPS provides.
+  #
+  # They are kept as numbered generations, with the previous one as a
+  # backup. Once committed, they replace the files above, the [lns] files
+  # and lns.server. Write a generation's number into tc.current or
+  # cups.current to restore it; delete the file to use this config again.
   credentials_dir="{{ cups.credentials_dir }}"
 
-  # Signature verification key file paths.
+  # Signature key files. Their CRCs are reported to CUPS; firmware
+  # updates are not applied.
   sig_keys=[
     {{#each cups.sig_keys}}
     "{{this}}",
@@ -187,9 +202,36 @@ pub fn run(config: &Configuration) {
 
     let mut reg = Handlebars::new();
     reg.register_escape_fn(|s| s.to_string().replace('"', r#"\""#));
-    println!(
-        "{}",
-        reg.render_template(template, config)
-            .expect("Render configfile error")
-    );
+    Ok(reg.render_template(template, config)?)
+}
+
+pub fn run(config: &Configuration) {
+    println!("{}", render(config).expect("Render configfile error"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn configfile_template_renders() {
+        let mut config = Configuration::default();
+        config.lns.ca_cert = "/etc/stationd/lns/ca.der".into();
+        config.lns.tls_cert = "/etc/stationd/lns/client.pem".into();
+        config.lns.tls_key = "/etc/stationd/lns/client.key".into();
+        config.cups.ca_cert = "/etc/stationd/cups/ca.pem".into();
+        config.cups.tls_cert = "/etc/stationd/cups/client.der".into();
+        config.cups.tls_key = "/etc/stationd/cups/token".into();
+        config.cups.sig_keys = vec!["/etc/stationd/sig-0.key".into()];
+
+        let parsed: Configuration = toml::from_str(&render(&config).unwrap()).unwrap();
+        assert_eq!(parsed.lns.ca_cert, config.lns.ca_cert);
+        assert_eq!(parsed.lns.tls_cert, config.lns.tls_cert);
+        assert_eq!(parsed.lns.tls_key, config.lns.tls_key);
+        assert_eq!(parsed.cups.ca_cert, config.cups.ca_cert);
+        assert_eq!(parsed.cups.tls_cert, config.cups.tls_cert);
+        assert_eq!(parsed.cups.tls_key, config.cups.tls_key);
+        assert_eq!(parsed.cups.credentials_dir, config.cups.credentials_dir);
+        assert_eq!(parsed.cups.sig_keys, config.cups.sig_keys);
+    }
 }
