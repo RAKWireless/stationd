@@ -1,32 +1,64 @@
 //! Fake Concentratord for testing.
 //!
-//! Mimics concentratord's ZMQ API: responds to GetGatewayId on a REP socket
-//! and publishes a test UplinkFrame on a PUB socket.
+//! Mimics Concentratord's ZMQ API without hardware: answers commands on the command socket
+//! and publishes uplinks and gateway stats on the event socket. Uplink counters follow a
+//! monotonic clock, so they advance and wrap like a real concentrator's. It can also
+//! simulate restarts, slow replies and failed downlinks.
 //!
 //! Usage:
-//!   1. Edit examples/fake_concentratord.toml with your gateway_id and URLs.
-//!   2. Update stationd.toml to match the URLs:
-//!        event_url   = "ipc:///tmp/test_concentratord_event"
-//!        command_url = "ipc:///tmp/test_concentratord_command"
-//!   3. Run this example:
-//!        cargo run --example fake_concentratord
-//!      or with a custom config:
-//!        cargo run --example fake_concentratord -- -c /path/to/config.toml
-//!   4. Run the main service in another terminal.
+//!
+//! 1. Edit `examples/fake_concentratord.toml` (every option is documented there).
+//! 2. Point `stationd.toml` at the same endpoints:
+//!    ```toml
+//!    event_url   = "ipc:///tmp/test_concentratord_event"
+//!    command_url = "ipc:///tmp/test_concentratord_command"
+//!    ```
+//! 3. Run this example, optionally with a custom config:
+//!    ```sh
+//!    cargo run --example fake_concentratord
+//!    cargo run --example fake_concentratord -- -c /path/to/config.toml
+//!    ```
+//! 4. Run the main service in another terminal.
+//!
+//! Send SIGUSR1 to simulate a restart: `kill -USR1 <pid>`.
 
-use chirpstack_api::{gw, prost::Message};
-use serde::Deserialize;
+#[allow(dead_code)]
+#[path = "../tests/common/sim.rs"]
+mod sim;
+
+#[allow(dead_code)]
+#[path = "../tests/common/concentratord.rs"]
+mod concentratord;
+
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
+
+use chirpstack_api::gw;
+use serde::Deserialize;
+use signal_hook::consts::SIGUSR1;
+use signal_hook::iterator::Signals;
+
+use concentratord::{AckPolicy, Handle, Options, Trigger};
 
 #[derive(Debug, Deserialize)]
 struct Config {
     gateway_id: String,
     #[serde(default = "default_stats_interval")]
     stats_interval: u64,
+    /// Seconds after start to simulate a restart; 0 never does.
+    #[serde(default)]
+    restart_after: u64,
+    #[serde(default)]
+    restart_start_count_us: u32,
+    #[serde(default = "default_restart_down_ms")]
+    restart_down_ms: u64,
+    #[serde(default)]
+    restart_on_configuration: bool,
     api: ApiConfig,
     uplink: UplinkConfig,
+    #[serde(default)]
+    downlink: DownlinkConfig,
 }
 
 #[derive(Debug, Deserialize)]
@@ -45,6 +77,27 @@ struct UplinkConfig {
     bandwidth: u32,
     #[serde(default = "default_uplink_interval")]
     interval: u64,
+    #[serde(default)]
+    start_count_us: u32,
+    #[serde(default)]
+    gps_time: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct DownlinkConfig {
+    #[serde(default = "default_ack_statuses")]
+    ack_statuses: Vec<String>,
+    #[serde(default)]
+    response_delay_ms: u64,
+}
+
+impl Default for DownlinkConfig {
+    fn default() -> Self {
+        DownlinkConfig {
+            ack_statuses: default_ack_statuses(),
+            response_delay_ms: 0,
+        }
+    }
 }
 
 fn default_frequency() -> u32 { 868_100_000 }
@@ -52,6 +105,29 @@ fn default_sf() -> u32 { 7 }
 fn default_bandwidth() -> u32 { 125_000 }
 fn default_uplink_interval() -> u64 { 10 }
 fn default_stats_interval() -> u64 { 30 }
+fn default_restart_down_ms() -> u64 { 1000 }
+fn default_ack_statuses() -> Vec<String> { vec!["OK".into()] }
+
+impl Config {
+    fn ack_statuses(&self) -> anyhow::Result<Vec<gw::TxAckStatus>> {
+        sim::parse_statuses(&self.downlink.ack_statuses.join(","))
+    }
+
+    fn options(&self) -> anyhow::Result<Options> {
+        Ok(Options {
+            gateway_id: self.gateway_id.clone(),
+            event_bind: self.api.event_bind.clone(),
+            command_bind: self.api.command_bind.clone(),
+            start_count_us: self.uplink.start_count_us,
+            gps_time: self.uplink.gps_time,
+            ack: AckPolicy::Fixed(self.ack_statuses()?),
+            response_delay: Duration::from_millis(self.downlink.response_delay_ms),
+            restart_start_count_us: self.restart_start_count_us,
+            restart_down: Duration::from_millis(self.restart_down_ms),
+            restart_on_configuration: self.restart_on_configuration,
+        })
+    }
+}
 
 fn main() {
     let config_path = parse_args();
@@ -59,6 +135,9 @@ fn main() {
         .unwrap_or_else(|e| panic!("Failed to read config '{}': {}", config_path, e));
     let config: Config = toml::from_str(&config_str)
         .unwrap_or_else(|e| panic!("Failed to parse config '{}': {}", config_path, e));
+    let options = config
+        .options()
+        .unwrap_or_else(|e| panic!("Invalid config '{}': {}", config_path, e));
 
     println!("Fake Concentratord starting...");
     println!("  Config:       {}", config_path);
@@ -66,77 +145,75 @@ fn main() {
     println!("  Event bind:   {}", config.api.event_bind);
     println!("  Command bind: {}", config.api.command_bind);
     println!(
-        "  Uplink:       {} Hz, SF{}, BW {} Hz, every {}s",
+        "  Uplink:       {} Hz, SF{}, BW {} Hz, every {}s, count_us from 0x{:08x}, GPS time {}",
         config.uplink.frequency,
         config.uplink.spreading_factor,
         config.uplink.bandwidth,
         config.uplink.interval,
+        config.uplink.start_count_us,
+        if config.uplink.gps_time { "on" } else { "off" },
+    );
+    println!(
+        "  Downlink:     acks {:?}, reply delay {} ms",
+        config.downlink.ack_statuses, config.downlink.response_delay_ms
+    );
+    println!(
+        "  Restart:      {}, down {} ms, count_us after 0x{:08x}, on configuration {}",
+        if config.restart_after > 0 {
+            format!("after {}s or on SIGUSR1", config.restart_after)
+        } else {
+            "on SIGUSR1".to_string()
+        },
+        config.restart_down_ms,
+        config.restart_start_count_us,
+        config.restart_on_configuration,
     );
     println!("  Stats:        every {}s", config.stats_interval);
 
-    // Clean up stale IPC sockets.
-    if let Some(path) = config.api.event_bind.strip_prefix("ipc://") {
-        let _ = std::fs::remove_file(path);
+    let handle = Arc::new(Handle::spawn(options).unwrap_or_else(|e| panic!("Failed to start: {:#}", e)));
+    println!("Event socket bound on {}", handle.event_endpoint());
+    println!("Command socket bound on {}", handle.command_endpoint());
+
+    if config.restart_after > 0 {
+        let handle = handle.clone();
+        let after = Duration::from_secs(config.restart_after);
+        thread::spawn(move || {
+            thread::sleep(after);
+            handle.restart_by(Trigger::Timer);
+        });
     }
-    if let Some(path) = config.api.command_bind.strip_prefix("ipc://") {
-        let _ = std::fs::remove_file(path);
+
+    {
+        let handle = handle.clone();
+        let mut signals = Signals::new([SIGUSR1]).expect("install SIGUSR1 handler");
+        thread::spawn(move || {
+            for _ in signals.forever() {
+                handle.restart_by(Trigger::Signal);
+            }
+        });
     }
 
-    let ctx = zmq::Context::new();
-
-    // PUB socket for events.
-    let event_sock = ctx.socket(zmq::PUB).expect("PUB socket");
-    event_sock
-        .bind(&config.api.event_bind)
-        .expect("bind PUB socket");
-    println!("PUB socket bound");
-
-    // REP socket for commands.
-    let cmd_sock = ctx.socket(zmq::REP).expect("REP socket");
-    cmd_sock
-        .bind(&config.api.command_bind)
-        .expect("bind REP socket");
-    println!("REP socket bound");
-
-    let config = Arc::new(config);
-
-    // Spawn command handler thread.
-    thread::spawn({
-        let config = config.clone();
-        move || {
-            println!("Command handler ready");
-            command_loop(&cmd_sock, &config.gateway_id);
-        }
-    });
-
-    // Wait for subscriber to connect.
-    println!("\nWaiting 3 seconds for subscribers...");
-    thread::sleep(Duration::from_secs(3));
-
-    println!("Publishing events...\n");
+    println!("\nWaiting for a subscriber...");
+    while handle.wait_subscriber(Duration::from_secs(3600)).is_err() {}
+    println!("Subscriber connected, publishing events...\n");
 
     let mut uplink_count: u32 = 0;
     let mut tick: u64 = 0;
-
     loop {
         tick += 1;
 
         if config.stats_interval > 0 && tick % config.stats_interval == 0 {
-            let stats_event = gw::Event {
-                event: Some(gw::event::Event::GatewayStats(gw::GatewayStats {
-                    gateway_id: config.gateway_id.clone(),
-                    ..Default::default()
-                })),
-            };
-            event_sock
-                .send(stats_event.encode_to_vec(), 0)
-                .expect("send stats");
-            println!("[tick {}] Published gateway stats", tick);
+            handle.publish_stats();
         }
 
         if config.uplink.interval > 0 && tick % config.uplink.interval == 0 {
             uplink_count += 1;
-            publish_test_uplink(&event_sock, &config, uplink_count);
+            handle.publish_uplink(sim::UplinkSpec {
+                frequency: config.uplink.frequency,
+                sf: config.uplink.spreading_factor,
+                bw: config.uplink.bandwidth,
+                phy_payload: sim::unconfirmed_data_up(0x2601_1234, uplink_count as u16, &[0xDE, 0xAD, 0xBE, 0xEF]),
+            });
         }
 
         thread::sleep(Duration::from_secs(1));
@@ -164,116 +241,71 @@ fn parse_args() -> String {
     std::process::exit(1);
 }
 
-fn command_loop(cmd_sock: &zmq::Socket, gateway_id: &str) {
-    loop {
-        let msg = match cmd_sock.recv_bytes(0) {
-            Ok(m) => m,
-            Err(e) => {
-                eprintln!("cmd recv error: {}", e);
-                continue;
-            }
-        };
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-        let cmd = match gw::Command::decode(msg.as_slice()) {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("cmd decode error: {}", e);
-                cmd_sock.send(&b""[..], 0).unwrap();
-                continue;
-            }
-        };
+    use chirpstack_api::gw::TxAckStatus;
 
-        match cmd.command {
-            Some(gw::command::Command::GetGatewayId(_)) => {
-                println!("  -> GetGatewayId, responding: {}", gateway_id);
-                let resp = gw::GetGatewayIdResponse {
-                    gateway_id: gateway_id.to_string(),
-                };
-                cmd_sock.send(resp.encode_to_vec(), 0).unwrap();
-            }
-            Some(gw::command::Command::SetGatewayConfiguration(cfg)) => {
-                println!(
-                    "  -> SetGatewayConfiguration, channels: {}",
-                    cfg.channels.len()
-                );
-                cmd_sock.send(&b""[..], 0).unwrap();
-            }
-            Some(gw::command::Command::SendDownlinkFrame(dl)) => {
-                println!("  -> SendDownlinkFrame, id: {}", dl.downlink_id);
-                let ack = gw::DownlinkTxAck {
-                    gateway_id: gateway_id.to_string(),
-                    downlink_id: dl.downlink_id,
-                    items: vec![gw::DownlinkTxAckItem {
-                        status: gw::TxAckStatus::Ok.into(),
-                    }],
-                    ..Default::default()
-                };
-                cmd_sock.send(ack.encode_to_vec(), 0).unwrap();
-            }
-            other => {
-                println!("  -> Unknown command: {:?}", other);
-                cmd_sock.send(&b""[..], 0).unwrap();
-            }
-        }
+    use super::sim::{self, CountUs};
+    use super::Config;
+
+    #[test]
+    fn count_us_tracks_monotonic_clock() {
+        let t0 = Instant::now();
+        let counter = CountUs::with_epoch(1_000, t0);
+        assert_eq!(counter.at(t0), 1_000);
+        assert_eq!(counter.at(t0 + Duration::from_millis(1_500)), 1_000 + 1_500_000);
+        assert_eq!(counter.at(t0 + Duration::from_secs(60)), 1_000 + 60_000_000);
     }
-}
 
-fn publish_test_uplink(sock: &zmq::Socket, config: &Config, count: u32) {
-    // Build a fake unconfirmed data up LoRaWAN frame.
-    // MHDR=0x40 (unconfirmed data up), DevAddr, FCtrl, FCnt, FPort, Payload, MIC
-    let mhdr: u8 = 0x40;
-    let dev_addr: [u8; 4] = [0x34, 0x12, 0x01, 0x26]; // 0x26011234 in LE
-    let fctrl: u8 = 0x00;
-    let fcnt: [u8; 2] = (count as u16).to_le_bytes();
-    let fport: u8 = 0x01;
-    let payload: [u8; 4] = [0xDE, 0xAD, 0xBE, 0xEF];
-    let mic: [u8; 4] = [0x12, 0x34, 0x56, 0x78];
+    #[test]
+    fn count_us_wraps_at_u32() {
+        // 65.536 s before the wrap.
+        let t0 = Instant::now();
+        let counter = CountUs::with_epoch(0xFC18_0000, t0);
+        assert_eq!(counter.at(t0 + Duration::from_millis(65_535)), 0xFFFF_FC18);
+        assert_eq!(counter.at(t0 + Duration::from_millis(65_536)), 0);
+        assert_eq!(counter.at(t0 + Duration::from_millis(65_537)), 1_000);
+    }
 
-    let mut phy_payload = Vec::with_capacity(17);
-    phy_payload.push(mhdr);
-    phy_payload.extend_from_slice(&dev_addr);
-    phy_payload.push(fctrl);
-    phy_payload.extend_from_slice(&fcnt);
-    phy_payload.push(fport);
-    phy_payload.extend_from_slice(&payload);
-    phy_payload.extend_from_slice(&mic);
+    fn statuses(config: &str, n_items: usize) -> Vec<TxAckStatus> {
+        let toml = format!(
+            "gateway_id = \"0016c001f156d7e5\"\n[api]\nevent_bind = \"x\"\ncommand_bind = \"y\"\n[uplink]\n{}",
+            config
+        );
+        let config: Config = toml::from_str(&toml).unwrap();
+        sim::ack_items(&config.ack_statuses().unwrap(), n_items)
+            .iter()
+            .map(|i| i.status())
+            .collect()
+    }
 
-    let uplink = gw::UplinkFrame {
-        phy_payload,
-        tx_info: Some(gw::UplinkTxInfo {
-            frequency: config.uplink.frequency,
-            modulation: Some(gw::Modulation {
-                parameters: Some(gw::modulation::Parameters::Lora(gw::LoraModulationInfo {
-                    bandwidth: config.uplink.bandwidth,
-                    spreading_factor: config.uplink.spreading_factor,
-                    code_rate: gw::CodeRate::Cr45.into(),
-                    polarization_inversion: false,
-                    ..Default::default()
-                })),
-            }),
-        }),
-        rx_info: Some(gw::UplinkRxInfo {
-            uplink_id: count,
-            context: vec![0x00, 0x01, 0x00, count as u8],
-            rssi: -60,
-            snr: 10.0,
-            crc_status: gw::CrcStatus::CrcOk.into(),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
+    #[test]
+    fn ack_statuses_follow_config() {
+        use TxAckStatus::*;
+        // No [downlink] section: today's single OK.
+        assert_eq!(statuses("", 1), vec![Ok]);
+        assert_eq!(statuses("[downlink]\nack_statuses = [\"OK\"]", 2), vec![Ok, Ignored]);
+        assert_eq!(
+            statuses("[downlink]\nack_statuses = [\"TOO_LATE\", \"OK\"]", 3),
+            vec![TooLate, Ok, Ignored]
+        );
+        assert_eq!(statuses("[downlink]\nack_statuses = [\"TOO_LATE\"]", 2), vec![TooLate, TooLate]);
+    }
 
-    let event = gw::Event {
-        event: Some(gw::event::Event::UplinkFrame(uplink)),
-    };
+    #[test]
+    fn gps_time_is_utc_plus_leap_offset() {
+        let utc = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let gps = sim::time_since_gps_epoch(utc);
+        assert_eq!(gps.seconds, 1_700_000_000 - 315_964_800 + 18);
+        assert_eq!(gps.nanos, 0);
 
-    sock.send(event.encode_to_vec(), 0).expect("send uplink");
-    println!(
-        "[uplink #{}] Published: DevAddr=26011234, FCnt={}, SF{}/BW{}kHz, {} Hz",
-        count,
-        count,
-        config.uplink.spreading_factor,
-        config.uplink.bandwidth / 1000,
-        config.uplink.frequency,
-    );
+        let gps = sim::time_since_gps_epoch(utc + Duration::from_millis(250));
+        assert_eq!(gps.nanos, 250_000_000);
+
+        // The clock-driven path stamps something close to now.
+        let now = sim::time_since_gps_epoch(SystemTime::now());
+        assert!(now.seconds > 1_700_000_000 - 315_964_800);
+    }
 }

@@ -1,4 +1,8 @@
 # Fake Concentratord configuration.
+#
+# Every key except gateway_id and the [api] binds is optional. A missing key takes the
+# default shown, and the defaults behave like the original tool apart from the uplink
+# counter, which now follows a monotonic clock.
 
 # Gateway ID (16 hex chars).
 gateway_id = "0016c001f156d7e5"
@@ -6,14 +10,29 @@ gateway_id = "0016c001f156d7e5"
 # Statistics interval (seconds).
 stats_interval = 30
 
+# Seconds after start to simulate a restart; 0 never does. SIGUSR1 also restarts
+# (`kill -USR1 <pid>`). A restart closes and rebinds both sockets, resets count_us and
+# forgets the configuration stationd last pushed, as a Concentratord process restart does.
+restart_after = 0
+
+# count_us right after a restart.
+restart_start_count_us = 0
+
+# How long the sockets stay closed during a restart (milliseconds).
+restart_down_ms = 1000
+
+# Restart after answering every SetGatewayConfiguration, as the real Concentratord does to
+# apply a new configuration. This restart keeps the configuration just received.
+restart_on_configuration = false
+
 
 # ZMQ API configuration.
 [api]
 
-  # Event PUB socket bind.
+  # Event socket bind.
   event_bind = "ipc:///tmp/test_concentratord_event"
 
-  # Command REP socket bind.
+  # Command socket bind.
   command_bind = "ipc:///tmp/test_concentratord_command"
 
 
@@ -31,3 +50,25 @@ stats_interval = 30
 
   # Interval between test uplinks (seconds).
   interval = 10
+
+  # count_us at start. The counter is 32 bits of microseconds and wraps at 2^32, so a value
+  # close to the top forces an early wrap: 0xFC180000 wraps 65.536 s after start.
+  start_count_us = 0
+
+  # Stamp uplinks with time_since_gps_epoch, from the system clock converted to GPS time.
+  gps_time = false
+
+
+# Downlink acknowledgement configuration.
+[downlink]
+
+  # Status of each item of a SendDownlinkFrame, in order; the last one repeats for any
+  # further items. After the first OK the remaining items are IGNORED, as Concentratord
+  # stops at the first item it accepts. Names as in the protobuf TxAckStatus: OK, TOO_LATE,
+  # TOO_EARLY, COLLISION_PACKET, COLLISION_BEACON, TX_FREQ, TX_POWER, GPS_UNLOCKED,
+  # QUEUE_FULL, INTERNAL_ERROR, DUTY_CYCLE_OVERFLOW.
+  ack_statuses = ["OK"]
+
+  # Delay before each SendDownlinkFrame reply (milliseconds). Commands are handled one at a
+  # time, so a slow reply also holds up the commands behind it.
+  response_delay_ms = 0

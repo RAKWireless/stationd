@@ -74,6 +74,38 @@
   url = "2.5"
 
 [dev-dependencies]
+  # Server side of the fake LNS and fake CUPS. ring only: a second crypto provider
+  # would make rustls's process-wide default provider ambiguous.
+  tokio-rustls = { version = "0.26", default-features = false, features = [
+    "ring",
+    "tls12",
+    "logging",
+  ] }
+  tempfile = "3.25"
+
+# Targets that need a backend say so, so that a build without that backend skips them
+# instead of failing.
+[[example]]
+  name = "fake_concentratord"
+  required-features = ["concentratord"]
+[[example]]
+  name = "load_test"
+  required-features = ["concentratord", "semtech_udp"]
+[[test]]
+  name = "harness_smoke"
+  required-features = ["concentratord"]
+[[test]]
+  name = "harness_smoke_tls"
+  required-features = ["concentratord"]
+[[test]]
+  name = "harness_contract"
+  required-features = ["concentratord"]
+[[test]]
+  name = "harness_contract_restart"
+  required-features = ["concentratord"]
+[[test]]
+  name = "harness_smoke_udp"
+  required-features = ["semtech_udp"]
 
   # Debian packaging.
   [package.metadata.deb]

@@ -115,8 +115,12 @@ clean:
 	cargo clean
 	rm -rf dist
 
-# Run tests
+# Run tests. Clippy covers every target (tests and examples included) with the default
+# features and with each backend alone, so feature-gated code is checked both ways.
 test:
-	cargo clippy --no-deps
+	cargo clippy --no-deps --all-targets
+	cargo clippy --no-deps --all-targets --no-default-features --features concentratord
+	cargo clippy --no-deps --all-targets --no-default-features --features semtech_udp
 	cargo test
+	cargo test --examples
 
