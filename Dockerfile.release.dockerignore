@@ -1,0 +1,9 @@
+# BuildKit uses this file instead of the root .dockerignore when building
+# Dockerfile.release. The root file keeps dist/ out of the from-source build in
+# Dockerfile, but this image is assembled from the pre-built binaries staged
+# under dist/, so it would otherwise fail with "dist/stationd-*/stationd: not
+# found". Only the files Dockerfile.release copies are let in.
+*
+!dist/stationd-*/stationd
+!packaging/docker/stationd.toml
+!packaging/docker/docker-entrypoint.sh
