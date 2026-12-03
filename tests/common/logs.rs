@@ -79,6 +79,37 @@ impl Capture {
         }
     }
 
+    /// Waits until more than `seen` lines contain `pattern` and returns the newest: a line
+    /// that appeared after the caller counted `seen`, not one left from earlier.
+    pub async fn wait_for_more(
+        &self,
+        pattern: &str,
+        seen: usize,
+        timeout: Duration,
+    ) -> anyhow::Result<String> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let lines = self.lines.lock().unwrap();
+                let matching: Vec<&String> = lines.iter().filter(|l| l.contains(pattern)).collect();
+                if matching.len() > seen {
+                    return Ok(matching[matching.len() - 1].clone());
+                }
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                anyhow::bail!(
+                    "no new log line containing {:?} within {:?} ({} before)",
+                    pattern,
+                    timeout,
+                    seen
+                );
+            }
+        }
+    }
+
     /// How many lines contain `pattern`.
     pub fn count(&self, pattern: &str) -> usize {
         self.lines

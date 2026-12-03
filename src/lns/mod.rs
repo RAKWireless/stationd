@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::pin::Pin;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, LazyLock, Mutex, RwLock,
@@ -6,8 +7,9 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use chirpstack_api::gw;
+use chirpstack_api::{common, gw};
 use log::{debug, error, info, warn};
+use tokio::sync::futures::Notified;
 use tokio::sync::{Notify, mpsc};
 
 use crate::config::Configuration;
@@ -18,16 +20,13 @@ pub mod discovery;
 pub mod downlink;
 pub mod messages;
 pub mod router_config;
-pub mod timesync;
+pub mod session;
 pub mod uplink;
 pub mod websocket;
 
 /// Sender for outgoing WebSocket text messages.
 static WS_SENDER: LazyLock<RwLock<Option<mpsc::UnboundedSender<String>>>> =
     LazyLock::new(|| RwLock::new(None));
-
-/// Current session counter, incremented on each reconnect.
-static SESSION_COUNTER: LazyLock<RwLock<u8>> = LazyLock::new(|| RwLock::new(0));
 
 /// Current router_config state (data rate table, filters, etc.).
 static ROUTER_CONFIG: LazyLock<RwLock<Option<router_config::RouterConfigState>>> =
@@ -85,8 +84,9 @@ pub(crate) fn is_mesh_context(context: &[u8]) -> bool {
     context.len() == MESH_CTX_LEN && context[..MESH_CTX_PREFIX.len()] == MESH_CTX_PREFIX
 }
 
-/// Discriminator bit for synthesized counters. A real concentrator `count_us` is a `u32`
-/// and so never reaches bit 47, which keeps the two numbering spaces disjoint.
+/// Discriminator bit for synthesized counters. A real counter is extended within its
+/// session but kept below bit 47 (`session::COUNTER_LIMIT`), which keeps the two numbering
+/// spaces disjoint.
 const SYNTHETIC_XTIME_FLAG: i64 = 1 << 47;
 
 /// Monotonic source for synthesized counters, in microseconds since process start.
@@ -98,11 +98,30 @@ static XTIME_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 /// counter (mesh-relayed ones) take this lock, so contention is negligible.
 static LAST_SYNTHETIC_US: Mutex<i64> = Mutex::new(0);
 
-/// Reconstruct the `xtime` for an uplink.
+/// An `xtime`: the session tag in bits 48-55, the counter in bits 0-47.
+pub(crate) fn compose_xtime(tag: u8, counter: i64) -> i64 {
+    ((tag as i64) << 48) | (counter & 0x0000_FFFF_FFFF_FFFF)
+}
+
+/// A strictly increasing counter for an uplink that carries no concentrator timestamp,
+/// flagged with bit 47.
+fn synthetic_counter() -> i64 {
+    let now_us = XTIME_EPOCH.elapsed().as_micros() as i64 & 0x0000_7FFF_FFFF_FFFF;
+    // Strictly increasing even if two uplinks land in the same microsecond.
+    let unique = {
+        let mut last = LAST_SYNTHETIC_US.lock().unwrap();
+        *last = if now_us > *last { now_us } else { *last + 1 };
+        *last
+    };
+    SYNTHETIC_XTIME_FLAG | unique
+}
+
+/// The `xtime` for an uplink, or `None` when it must be dropped: a backend counter reset
+/// was found, and the session that replaces it starts with the next LNS connection.
 ///
-/// For a plain concentratord context the first four bytes really are a big-endian
-/// `count_us`, and that value is used unchanged -- direct (non-mesh) deployments keep
-/// their existing on-the-wire behaviour exactly.
+/// For a plain concentratord or UDP context, the first four bytes are the backend's 32-bit
+/// counter. Within a session it is extended past its wrap (`session::observe_uplink`), and
+/// before the first wrap the value is the raw counter, as it always was.
 ///
 /// A mesh-relayed context carries no timestamp at all: the mesh proxy overwrote it, and
 /// `UplinkRxInfo` has no other counter field. Deriving `count_us` from those bytes yields
@@ -110,21 +129,58 @@ static LAST_SYNTHETIC_US: Mutex<i64> = Mutex::new(0);
 /// synthesize a strictly increasing microsecond counter. This is safe because `xtime` is an
 /// opaque correlation token to the LNS and downlinks are scheduled with `Delay` timing
 /// relative to the context, never from `xtime`.
-pub(crate) fn uplink_xtime(session: u8, context: &[u8]) -> i64 {
-    let counter = if is_mesh_context(context) || context.len() < 4 {
-        let now_us = XTIME_EPOCH.elapsed().as_micros() as i64 & 0x0000_7FFF_FFFF_FFFF;
-        // Strictly increasing even if two uplinks land in the same microsecond.
-        let unique = {
-            let mut last = LAST_SYNTHETIC_US.lock().unwrap();
-            *last = if now_us > *last { now_us } else { *last + 1 };
-            *last
-        };
-        SYNTHETIC_XTIME_FLAG | unique
-    } else {
-        u32::from_be_bytes([context[0], context[1], context[2], context[3]]) as i64
-    };
+pub(crate) fn uplink_xtime(context: &[u8]) -> Option<i64> {
+    if is_mesh_context(context) || context.len() < 4 {
+        return Some(compose_xtime(session::current(), synthetic_counter()));
+    }
+    let raw = u32::from_be_bytes([context[0], context[1], context[2], context[3]]);
+    match session::observe_uplink(raw) {
+        session::UplinkTime::Forward { tag, counter } => Some(compose_xtime(tag, counter)),
+        session::UplinkTime::Drop => None,
+    }
+}
 
-    ((session as i64) << 48) | (counter & 0x0000_FFFF_FFFF_FFFF)
+/// Removes cached contexts of every session but `keep_tag`: their counters are on a base
+/// that no longer exists.
+pub(crate) fn purge_context_cache(keep_tag: u8) {
+    let mut cache = CONTEXT_CACHE.lock().unwrap();
+    let before = cache.len();
+    cache.retain(|xtime, _| ((xtime >> 48) & 0xFF) as u8 == keep_tag);
+    if cache.len() < before {
+        debug!(
+            "Purged {} cached contexts of earlier sessions",
+            before - cache.len()
+        );
+    }
+}
+
+/// Set once the backend has delivered GPS time or a GPS location. Never cleared: a GPS
+/// that loses its fix still exists.
+pub(crate) static BACKEND_GPS_SEEN: AtomicBool = AtomicBool::new(false);
+
+/// Records that the backend reports GPS; `gps` is advertised from the next connection.
+pub(crate) fn note_backend_gps(how: &str) {
+    if !BACKEND_GPS_SEEN.swap(true, Ordering::Relaxed) {
+        info!(
+            "Backend reports GPS ({}); `gps` is advertised from the next LNS connection",
+            how
+        );
+    }
+}
+
+/// The `features` of the `version` message.
+pub(crate) fn version_features() -> String {
+    if BACKEND_GPS_SEEN.load(Ordering::Relaxed) {
+        "gps".to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// A location from a GPS fix. Both backends also label configured static coordinates as
+/// GPS; those count too, as there is no way to tell them apart. 0/0 is "no fix".
+pub(crate) fn is_gps_location(loc: &common::Location) -> bool {
+    loc.source() == common::LocationSource::Gps && (loc.latitude != 0.0 || loc.longitude != 0.0)
 }
 
 /// Cache of full rx_info.context blobs, keyed by xtime.
@@ -168,6 +224,7 @@ fn sweep_context_cache() {
 
 pub async fn setup(conf: &Configuration) -> Result<()> {
     credentials::prepare(conf);
+    session::set_backend(conf.backend.enabled.to_string());
     let gateway_id = crate::backend::get_gateway_id().await?;
     let conf = Arc::new(conf.clone());
 
@@ -219,22 +276,32 @@ fn note_failure(streak: &mut FailureStreak, tc: &credentials::CredSet, conf: &Co
     }
 }
 
+/// Registers a connection attempt's reconnect waiter, after its session has started.
+/// From here on a reconnect request closes this attempt's connection. Returns false when
+/// a backend reset was found since the session started: its request found no waiter, so
+/// the attempt must start over with a new session.
+fn watch_reconnects(mut notified: Pin<&mut Notified<'_>>) -> bool {
+    notified.as_mut().enable();
+    // A reason stored while no connection was waiting must not be reported for this one.
+    take_reconnect_reason();
+    !session::suspended()
+}
+
 async fn connection_loop(conf: Arc<Configuration>, gateway_id: String) {
     let mut streak = FailureStreak::default();
     loop {
-        // Increment session counter on each connection attempt.
-        {
-            let mut session = SESSION_COUNTER.write().unwrap();
-            *session = session.wrapping_add(1);
-        }
+        // Each connection attempt starts a new session: a new tag and a fresh counter base.
+        session::start_new_session();
 
         // Wait for reconnect requests from here on, before the set is read: a CUPS commit
-        // that lands while this attempt is being set up then closes the connection
-        // instead of leaving it on the old set.
+        // or a backend reset while this attempt is being set up then closes the connection
+        // instead of leaving it on the old set or the old counter base.
         let notified = RECONNECT.notified();
         tokio::pin!(notified);
-        notified.as_mut().enable();
-        take_reconnect_reason();
+        if !watch_reconnects(notified.as_mut()) {
+            debug!("Backend reset while the connection attempt started; starting over");
+            continue;
+        }
 
         let tc = credentials::effective(&conf, Category::Tc);
         let loaded = tc.token_headers().and_then(|headers| {
@@ -330,6 +397,17 @@ async fn connection_loop(conf: Arc<Configuration>, gateway_id: String) {
 
 /// Send an uplink frame to the LNS via the WebSocket connection.
 pub async fn send_uplink(frame: &gw::UplinkFrame) -> Result<()> {
+    // Whether the backend has GPS is noted for every uplink, connected or not, so that the
+    // next `version` message can say so.
+    if let Some(rx_info) = &frame.rx_info {
+        if rx_info.time_since_gps_epoch.is_some() {
+            note_backend_gps("time");
+        }
+        if rx_info.location.as_ref().is_some_and(is_gps_location) {
+            note_backend_gps("location");
+        }
+    }
+
     let sender = {
         let s = WS_SENDER.read().unwrap();
         s.clone()
@@ -361,11 +439,6 @@ pub async fn send_uplink(frame: &gw::UplinkFrame) -> Result<()> {
         *mt
     };
 
-    let session = {
-        let s = SESSION_COUNTER.read().unwrap();
-        *s
-    };
-
     // Single source of truth: the same xtime is cached as the key and reported to the LNS,
     // so the insert key and the value the LNS echoes back can never diverge.
     let context: &[u8] = frame
@@ -373,7 +446,10 @@ pub async fn send_uplink(frame: &gw::UplinkFrame) -> Result<()> {
         .as_ref()
         .map(|rx| rx.context.as_slice())
         .unwrap_or(&[]);
-    let xtime = uplink_xtime(session, context);
+    let Some(xtime) = uplink_xtime(context) else {
+        debug!("Dropping uplink: the backend counter was reset and the LNS connection is reopening");
+        return Ok(());
+    };
 
     if CONTEXT_CACHING_ENABLED.load(Ordering::Relaxed)
         && let Some(rx_info) = &frame.rx_info
@@ -391,7 +467,17 @@ pub async fn send_uplink(frame: &gw::UplinkFrame) -> Result<()> {
         );
     }
 
-    let msg = uplink::frame_to_json(frame, &rc, session, ref_time, xtime)?;
+    let msg = uplink::frame_to_json(frame, &rc, ref_time, xtime)?;
+    debug!(
+        "Forwarding uplink, xtime: {:#x}, session: {}, gpstime: {}",
+        xtime,
+        (xtime >> 48) & 0xFF,
+        frame
+            .rx_info
+            .as_ref()
+            .and_then(|rx| rx.time_since_gps_epoch.as_ref())
+            .map_or(0, |d| d.seconds * 1_000_000 + d.nanos as i64 / 1_000)
+    );
 
     // Clear MuxTime after using it.
     if ref_time.is_some() {
@@ -470,7 +556,9 @@ mod tests {
     // Helpers
     // -----------------------------------------------------------------------
 
-    /// Reset the shared statics to a defined state before each test.
+    /// Reset the shared statics to a defined state before each test. The lock also
+    /// serialises the tests that drive the process-wide session state and reconnect
+    /// signal: every session change purges the context cache.
     fn setup(caching: bool) -> std::sync::MutexGuard<'static, ()> {
         let guard = CACHE_TEST_LOCK.lock().unwrap();
         clear_context_cache();
@@ -537,7 +625,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Defect 1: distinct xtime per uplink (RQ-003)
+    // Distinct xtime per uplink
     // -----------------------------------------------------------------------
 
     /// A mesh-relayed context: [1,2,3] + relay_id(4) + uplink_id(2).
@@ -576,7 +664,7 @@ mod tests {
         let ids = [0x02ee_u16, 0x02ef, 0x02f0, 0x02f1];
         for id in ids {
             let ctx = mesh_ctx(id);
-            cache_context(uplink_xtime(1, &ctx), ctx);
+            cache_context(compose_xtime(1, synthetic_counter()), ctx);
         }
         assert_eq!(
             CONTEXT_CACHE.lock().unwrap().len(),
@@ -587,31 +675,191 @@ mod tests {
 
     #[test]
     fn test_mesh_xtime_is_flagged_and_monotonic() {
-        let a = uplink_xtime(1, &mesh_ctx(1));
-        let b = uplink_xtime(1, &mesh_ctx(2));
+        let a = compose_xtime(1, synthetic_counter());
+        let b = compose_xtime(1, synthetic_counter());
         assert!(a & SYNTHETIC_XTIME_FLAG != 0, "synthetic values carry bit 47");
         assert!(b > a, "synthesized counters strictly increase");
     }
 
     #[test]
-    fn test_direct_context_keeps_real_count_us() {
-        // A plain 4-byte concentratord context must round-trip unchanged, so direct
-        // deployments keep their existing on-the-wire xtime.
-        let ctx = vec![0x0f, 0xcd, 0x2e, 0x3c];
-        let xtime = uplink_xtime(1, &ctx);
-        assert_eq!(xtime, legacy_xtime(1, &ctx));
-        assert_eq!(xtime & SYNTHETIC_XTIME_FLAG, 0, "not flagged as synthetic");
+    fn direct_context_xtime_unchanged_before_first_wrap() {
+        // Within the first 32-bit period of a session, a plain 4-byte context gives the
+        // xtime it always gave, so direct deployments keep their on-the-wire behaviour.
+        let t0 = Instant::now();
+        let mut base = session::TimeBase::default();
+        let first = 0x0fcd_2e3cu32;
+        for raw in [first, 0x0fd7_6d6c, 0x109b_2d6c] {
+            let now = t0 + Duration::from_micros((raw - first) as u64);
+            let session::Observation::Counter(counter) = base.observe(raw, now) else {
+                panic!("not a counter");
+            };
+            let ctx = raw.to_be_bytes();
+            let xtime = compose_xtime(1, counter);
+            assert_eq!(xtime, legacy_xtime(1, &ctx));
+            assert_eq!(xtime & SYNTHETIC_XTIME_FLAG, 0, "not flagged as synthetic");
+        }
     }
 
     #[test]
     fn test_synthetic_and_real_spaces_cannot_collide() {
-        // Real count_us is a u32, so it can never reach bit 47.
-        let real = uplink_xtime(1, &[0xff, 0xff, 0xff, 0xff]);
-        let synthetic = uplink_xtime(1, &mesh_ctx(1));
+        // A real counter is extended within its session but stays below bit 47.
+        let real = compose_xtime(1, session::COUNTER_LIMIT - 1);
+        let synthetic = compose_xtime(1, synthetic_counter());
         assert_eq!(real & SYNTHETIC_XTIME_FLAG, 0);
         assert!(synthetic & SYNTHETIC_XTIME_FLAG != 0);
         assert_ne!(real, synthetic);
     }
+
+    #[test]
+    fn new_session_purges_context_cache() {
+        let _g = setup(true);
+
+        // By reconnecting: a new connection's session.
+        let old = session::current();
+        cache_context(compose_xtime(old, 1_000), vec![1]);
+        let new = session::start_new_session();
+        cache_context(compose_xtime(new, 2_000), vec![2]);
+        assert_eq!(get_cached_context(compose_xtime(old, 1_000)), None);
+        assert_eq!(get_cached_context(compose_xtime(new, 2_000)), Some(vec![2]));
+
+        // In place: the restart that applies a channel plan.
+        session::expect_backend_restart();
+        session::backend_restarted();
+        assert_ne!(session::current(), new);
+        assert!(!session::suspended());
+        assert_eq!(get_cached_context(compose_xtime(new, 2_000)), None, "purged on the switch");
+        session::start_new_session();
+    }
+
+    #[test]
+    fn context_lookup_across_wrap() {
+        let _g = setup(true);
+        // An uplink just before the 32-bit wrap, in epoch 0 of session 5.
+        let uplink = compose_xtime(5, 0xFFFF_FF00);
+        let full_ctx = vec![0xFF, 0xFF, 0xFF, 0x00, 0xAA, 0xBB];
+        cache_context(uplink, full_ctx.clone());
+        // The LNS answers with the uplink xtime plus 1 s, which crosses 2^32.
+        let dnmsg_xtime = uplink + 1_000_000;
+        assert_eq!((dnmsg_xtime & 0x0000_FFFF_FFFF_FFFF) >> 32, 1);
+        // The offset probe finds the uplink one second back.
+        assert_eq!(get_cached_context(dnmsg_xtime - 1_000_000), Some(full_ctx));
+        assert_eq!(get_cached_context(dnmsg_xtime), None);
+    }
+
+    #[test]
+    fn version_features_gps_rule() {
+        let _g = setup(true);
+        BACKEND_GPS_SEEN.store(false, Ordering::Relaxed);
+        assert_eq!(version_features(), "");
+        note_backend_gps("time");
+        assert_eq!(version_features(), "gps");
+        BACKEND_GPS_SEEN.store(false, Ordering::Relaxed);
+        note_backend_gps("location");
+        assert_eq!(version_features(), "gps");
+        // Never cleared once seen.
+        note_backend_gps("time");
+        assert_eq!(version_features(), "gps");
+        BACKEND_GPS_SEEN.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn stats_location_counts_as_gps() {
+        let loc = |source: common::LocationSource, lat: f64, lon: f64| common::Location {
+            latitude: lat,
+            longitude: lon,
+            altitude: 10.0,
+            source: source.into(),
+            accuracy: 0.0,
+        };
+        assert!(is_gps_location(&loc(common::LocationSource::Gps, 52.0, 4.3)));
+        assert!(is_gps_location(&loc(common::LocationSource::Gps, 0.0, 4.3)));
+        assert!(!is_gps_location(&loc(common::LocationSource::Gps, 0.0, 0.0)), "0/0 is no fix");
+        assert!(!is_gps_location(&loc(common::LocationSource::Config, 52.0, 4.3)));
+        assert!(!is_gps_location(&loc(common::LocationSource::Unknown, 52.0, 4.3)));
+    }
+
+    // The reconnect signal: a request reaches the connection whatever it is doing, and a
+    // stale one never closes a later connection.
+
+    /// Runs `f` on a runtime of its own, so that a test can hold the session lock around it.
+    fn block_on<F: std::future::Future>(f: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(f)
+    }
+
+    #[test]
+    fn reconnect_watch_request_before_waiter_closes_via_suspended() {
+        let _g = setup(true);
+        block_on(async {
+            session::start_new_session();
+            // A reset found after the session started, before the waiter exists: its request
+            // reaches no one.
+            session::backend_restarted();
+            let notified = RECONNECT.notified();
+            tokio::pin!(notified);
+            assert!(!watch_reconnects(notified.as_mut()), "the attempt starts over");
+            assert!(
+                tokio::time::timeout(Duration::from_millis(20), notified.as_mut()).await.is_err(),
+                "the request itself was not kept"
+            );
+            session::start_new_session();
+            assert!(!session::suspended());
+        });
+    }
+
+    #[test]
+    fn reconnect_watch_request_during_connect_is_kept() {
+        let _g = setup(true);
+        block_on(async {
+            session::start_new_session();
+            let notified = RECONNECT.notified();
+            tokio::pin!(notified);
+            assert!(watch_reconnects(notified.as_mut()));
+            // While the connection is being set up, nobody polls the waiter.
+            request_reconnect("during connect");
+            tokio::time::timeout(Duration::from_millis(20), notified.as_mut())
+                .await
+                .expect("the request reaches the connection once it waits");
+            assert_eq!(take_reconnect_reason().as_deref(), Some("during connect"));
+        });
+    }
+
+    #[test]
+    fn reconnect_watch_request_during_message_is_kept() {
+        let _g = setup(true);
+        block_on(async {
+            session::start_new_session();
+            let notified = RECONNECT.notified();
+            tokio::pin!(notified);
+            assert!(watch_reconnects(notified.as_mut()));
+            // The read loop polled the waiter, then went off to handle a message.
+            assert!(tokio::time::timeout(Duration::from_millis(5), notified.as_mut()).await.is_err());
+            request_reconnect("during a message");
+            tokio::time::timeout(Duration::from_millis(20), notified.as_mut())
+                .await
+                .expect("the request is there when the loop comes back");
+            assert_eq!(take_reconnect_reason().as_deref(), Some("during a message"));
+        });
+    }
+
+    #[test]
+    fn reconnect_watch_stale_reason_is_cleared() {
+        let _g = setup(true);
+        block_on(async {
+            // A request while no connection waits: dropped, but its reason was stored.
+            request_reconnect("stale");
+            session::start_new_session();
+            let notified = RECONNECT.notified();
+            tokio::pin!(notified);
+            assert!(watch_reconnects(notified.as_mut()));
+            assert_eq!(take_reconnect_reason(), None, "a later connection never reports it");
+            assert!(tokio::time::timeout(Duration::from_millis(20), notified.as_mut()).await.is_err());
+        });
+    }
+
 
     // -----------------------------------------------------------------------
     // xtime encoding round-trip

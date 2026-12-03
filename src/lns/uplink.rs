@@ -11,7 +11,6 @@ use super::router_config::RouterConfigState;
 pub fn frame_to_json(
     frame: &gw::UplinkFrame,
     rc: &RouterConfigState,
-    _session: u8,
     ref_time: Option<f64>,
     xtime: i64,
 ) -> Result<String> {
@@ -242,6 +241,31 @@ fn eui_from_le_bytes(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpstime_zero_without_gps() {
+        let rx_info = gw::UplinkRxInfo {
+            context: vec![0, 0, 0x12, 0x34],
+            ..Default::default()
+        };
+        let upinfo = build_upinfo(&rx_info, 0x1234).unwrap();
+        assert_eq!(upinfo.gpstime, 0);
+        assert_eq!(upinfo.xtime, 0x1234);
+    }
+
+    #[test]
+    fn gpstime_from_backend_gps_time() {
+        let rx_info = gw::UplinkRxInfo {
+            context: vec![0, 0, 0x12, 0x34],
+            time_since_gps_epoch: Some(chirpstack_api::pbjson_types::Duration {
+                seconds: 1_400_000_000,
+                nanos: 123_456_789,
+            }),
+            ..Default::default()
+        };
+        let upinfo = build_upinfo(&rx_info, 0x1234).unwrap();
+        assert_eq!(upinfo.gpstime, 1_400_000_000_123_456);
+    }
 
     #[test]
     fn test_eui_from_le_bytes() {

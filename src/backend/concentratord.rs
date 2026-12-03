@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::Result;
 use async_trait::async_trait;
 use chirpstack_api::{gw, prost::Message};
-use log::{error, info, trace};
+use log::{debug, error, info, trace, warn};
 
 use super::Backend as BackendTrait;
 use crate::config::Configuration;
@@ -26,6 +26,16 @@ impl Backend {
             conf.backend.concentratord.event_url
         );
         let event_sock = zmq_ctx.socket(zmq::SUB)?;
+        // Concentratord rebinds its event socket whenever it restarts, including the
+        // restart it does to apply a configuration. The socket monitor reports that as a
+        // disconnect followed by a connect, even when no uplink arrives to show the
+        // counter reset. Set up before `connect`, so the first connect is seen too.
+        event_sock.monitor(
+            EVENT_MONITOR_ENDPOINT,
+            (zmq::SocketEvent::CONNECTED.to_raw() | zmq::SocketEvent::DISCONNECTED.to_raw()) as i32,
+        )?;
+        let monitor = zmq_ctx.socket(zmq::PAIR)?;
+        monitor.connect(EVENT_MONITOR_ENDPOINT)?;
         event_sock.connect(&conf.backend.concentratord.event_url)?;
         event_sock.set_subscribe("".as_bytes())?;
 
@@ -69,14 +79,16 @@ impl Backend {
         let forward_crc_invalid = conf.backend.filters.forward_crc_invalid;
         let forward_crc_missing = conf.backend.filters.forward_crc_missing;
 
-        let event_sock = Arc::new(Mutex::new(event_sock));
+        let sockets = Arc::new(Mutex::new(EventSockets {
+            event: event_sock,
+            monitor,
+        }));
 
         tokio::spawn({
-            let event_sock = event_sock.clone();
+            let sockets = sockets.clone();
             async move {
-
                 event_loop(
-                    event_sock,
+                    sockets,
                     forward_crc_ok,
                     forward_crc_invalid,
                     forward_crc_missing,
@@ -180,6 +192,11 @@ impl BackendTrait for Backend {
     async fn send_configuration_command(&self, pl: gw::GatewayConfiguration) -> Result<()> {
         info!("Sending configuration command");
 
+        // Concentratord answers, then restarts to apply the configuration. Mark that
+        // restart as expected before sending: it must also cover a reply that times out
+        // and a command that is sent again.
+        crate::lns::session::expect_backend_restart();
+
         let cmd = gw::Command {
             command: Some(gw::command::Command::SetGatewayConfiguration(pl)),
         };
@@ -196,35 +213,112 @@ impl BackendTrait for Backend {
     }
 }
 
+/// Where the event socket's monitor publishes; an `inproc://` endpoint of the same context.
+const EVENT_MONITOR_ENDPOINT: &str = "inproc://stationd-event-monitor";
+
+/// The event socket, and the PAIR socket its monitor publishes on.
+struct EventSockets {
+    event: zmq::Socket,
+    monitor: zmq::Socket,
+}
+
+/// What one poll of the event sockets found.
+enum Polled {
+    Nothing,
+    /// A monitor event: its code, from the first two bytes of the first frame.
+    Monitor(u16),
+    Event(Box<gw::Event>),
+}
+
+/// Reads one monitor event. `SocketEvent::from_raw` is avoided on purpose: it panics on
+/// event codes it doesn't know, and the code is only compared here.
+fn read_monitor_event(monitor: &zmq::Socket) -> Result<u16> {
+    let frame = monitor.recv_bytes(0)?;
+    if monitor.get_rcvmore()? {
+        // The second frame is the endpoint address.
+        let _ = monitor.recv_bytes(0)?;
+    }
+    if frame.len() < 2 {
+        return Err(anyhow!("short socket monitor event"));
+    }
+    Ok(u16::from_ne_bytes([frame[0], frame[1]]))
+}
+
+/// Connection state of the event socket, as its monitor reports it.
+#[derive(Default)]
+struct EventSocketWatch {
+    connected_once: bool,
+    disconnected: bool,
+}
+
+impl EventSocketWatch {
+    /// Takes a monitor event; true when it shows Concentratord came back after a
+    /// disconnect, that is, restarted.
+    fn on_event(&mut self, code: u16) -> bool {
+        if code == zmq::SocketEvent::DISCONNECTED.to_raw() {
+            if !self.disconnected {
+                warn!("Concentratord event API disconnected");
+            }
+            self.disconnected = true;
+            false
+        } else if code == zmq::SocketEvent::CONNECTED.to_raw() {
+            if !self.connected_once {
+                self.connected_once = true;
+                info!("Connected to Concentratord event API");
+                false
+            } else if self.disconnected {
+                self.disconnected = false;
+                info!("Concentratord event API connected again");
+                true
+            } else {
+                false
+            }
+        } else {
+            debug!("Concentratord event socket monitor event {}", code);
+            false
+        }
+    }
+}
+
 async fn event_loop(
-    event_sock: Arc<Mutex<zmq::Socket>>,
+    sockets: Arc<Mutex<EventSockets>>,
     forward_crc_ok: bool,
     forward_crc_invalid: bool,
     forward_crc_missing: bool,
 ) {
     trace!("Starting event loop");
+    let mut watch = EventSocketWatch::default();
 
     loop {
-        let event = tokio::task::spawn_blocking({
-            let event_sock = event_sock.clone();
+        let polled = tokio::task::spawn_blocking({
+            let sockets = sockets.clone();
 
-            move || -> Result<Option<gw::Event>> {
-                let event_sock = event_sock.lock().unwrap();
+            move || -> Result<Polled> {
+                let sockets = sockets.lock().unwrap();
 
                 // set poller so that we can timeout after 100ms
-                let mut items = [event_sock.as_poll_item(zmq::POLLIN)];
+                let mut items = [
+                    sockets.event.as_poll_item(zmq::POLLIN),
+                    sockets.monitor.as_poll_item(zmq::POLLIN),
+                ];
                 zmq::poll(&mut items, 100)?;
+                // The monitor goes first when both are ready, so a restart is usually seen
+                // before the first uplink of the new counter. ZMQ doesn't promise that
+                // order across two sockets, so the counter check on uplinks stays on too.
+                if items[1].is_readable() {
+                    return Ok(Polled::Monitor(read_monitor_event(&sockets.monitor)?));
+                }
                 if !items[0].is_readable() {
-                    return Ok(None);
+                    return Ok(Polled::Nothing);
                 }
 
-                let msg = event_sock.recv_bytes(0)?;
-                Ok(Some(gw::Event::decode(msg.as_slice())?))
+                let msg = sockets.event.recv_bytes(0)?;
+                Ok(Polled::Event(Box::new(gw::Event::decode(msg.as_slice())?)))
             }
         })
         .await;
 
-        let event = match event {
+        let polled = match polled {
             Ok(v) => v,
             Err(e) => {
                 error!("Task error: {}", e);
@@ -232,10 +326,15 @@ async fn event_loop(
             }
         };
 
-        match event {
-            Ok(Some(v)) => {
+        match polled {
+            Ok(Polled::Monitor(code)) => {
+                if watch.on_event(code) {
+                    crate::lns::session::backend_restarted();
+                }
+            }
+            Ok(Polled::Event(v)) => {
                 if let Err(err) = handle_event_msg(
-                    v,
+                    *v,
                     forward_crc_ok,
                     forward_crc_invalid,
                     forward_crc_missing,
@@ -246,7 +345,7 @@ async fn event_loop(
                     continue;
                 }
             }
-            Ok(None) => continue,
+            Ok(Polled::Nothing) => continue,
             Err(e) => {
                 error!("Error reading event, error: {}", e);
                 continue;
@@ -281,10 +380,13 @@ async fn handle_event_msg(
             );
             crate::lns::send_uplink(&v).await?;
         }
-        Some(gw::event::Event::GatewayStats(_v)) => {
+        Some(gw::event::Event::GatewayStats(v)) => {
             // BasicStation protocol does not have a stats message.
             // Stats are tracked internally by the LNS.
             trace!("Received gateway stats (not forwarded in BasicStation protocol)");
+            if v.location.as_ref().is_some_and(crate::lns::is_gps_location) {
+                crate::lns::note_backend_gps("location");
+            }
         }
         Some(gw::event::Event::Mesh(_v)) => {
             trace!("Received mesh event (not supported in BasicStation protocol)");

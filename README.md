@@ -22,7 +22,8 @@ This is a Rust implementation of the [LoRa Basics Station](https://github.com/lo
   - Uplink forwarding (`jreq`, `updf`, `propdf`)
   - Downlink handling (`dnmsg`, `dnsched`) for Class A, B, and C
   - Downlink TX confirmation (`dntxed`)
-  - Time synchronization
+  - Sessions that follow backend restarts, and an `xtime` that never goes back across the
+    counter wrap (see [Sessions and xtime](#sessions-and-xtime))
   - Dynamic channel plan configuration via `router_config`
 - **CUPS Protocol**: HTTPS-based credential and configuration management
   - Periodic update checks with configurable intervals
@@ -391,6 +392,30 @@ docker buildx build -f Dockerfile.release \
   --push -t rakwireless/stationd:latest .
 ```
 
+## Sessions and xtime
+
+Every uplink carries an `xtime`: a session tag in bits 48-55 and a counter in bits 0-47. The
+LNS echoes it in its `dnmsg`, and stationd only transmits a downlink timed from an `xtime`
+of the current session; one from an earlier session is dropped with an error, as Basic
+Station does.
+
+- **The counter** is the backend's 32-bit microsecond counter, extended within a session so
+  that it keeps counting past the wrap every 71.6 minutes. Before the first wrap it is the
+  backend's value unchanged.
+- **A session starts** on every LNS connection, and whenever the backend's counter resets:
+  - Concentratord restarts are seen on its event socket, or as a counter jump on the next
+    uplink. The restart Concentratord does to apply stationd's channel plan switches the
+    session on the open connection. Any other restart closes the connection; the next one
+    starts a new session and receives the channel plan again.
+  - A Semtech UDP packet forwarder restart is seen as a jump in `tmst` on the next uplink,
+    which is dropped, and the connection is reopened.
+- **`gps` in `features`**: the `version` message advertises `gps` once the backend has
+  delivered GPS time on an uplink, or a GPS location (Concentratord gateway stats, a UDP
+  `stat` with coordinates), from the next connection on. Static coordinates the backend
+  labels as GPS count too.
+- **Time sync**: stationd sends no `timesync` requests and keeps no GPS time offset; Class
+  B timing goes to the backend as GPS time.
+
 ## Project Structure
 
 ```
@@ -419,7 +444,7 @@ src/
 │   ├── router_config.rs    # Channel plan translation
 │   ├── uplink.rs           # Uplink frame conversion
 │   ├── downlink.rs         # Downlink frame conversion
-│   └── timesync.rs         # Time synchronization
+│   └── session.rs          # Session tag, extended counter, backend reset detection
 ├── cups/
 │   ├── mod.rs              # CUPS update loop, validation and commit of updates
 │   └── client.rs           # HTTPS client and response parser

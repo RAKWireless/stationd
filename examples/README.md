@@ -37,6 +37,9 @@ restart_on_configuration = false
 [downlink]
   ack_statuses = ["OK"]
   response_delay_ms = 0
+
+[stats]
+  # location = [52.0, 4.3, 10.0]
 ```
 
 | Key | Default | What it does |
@@ -54,6 +57,7 @@ restart_on_configuration = false
 | `uplink.gps_time` | `false` | Stamp uplinks with `time_since_gps_epoch` from the system clock |
 | `downlink.ack_statuses` | `["OK"]` | Status of each `SendDownlinkFrame` item, in order; the last one repeats. After the first `OK` the rest are `IGNORED` |
 | `downlink.response_delay_ms` | `0` | Delay before each `SendDownlinkFrame` reply |
+| `stats.location` | unset | `[latitude, longitude, altitude]` sent with source GPS in every gateway stats message, as Concentratord does with a GPS fix or static coordinates |
 
 **2.** Update `stationd.toml` to match the ZMQ URLs:
 

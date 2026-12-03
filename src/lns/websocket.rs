@@ -17,7 +17,7 @@ use super::messages::{
     DownlinkMessage, DownlinkSchedule, GenericMessage, RouterConfig, TimesyncResponse,
     VersionMessage,
 };
-use super::{downlink, router_config, timesync, LAST_MUX_TIME, ROUTER_CONFIG, WS_SENDER};
+use super::{downlink, router_config, session, LAST_MUX_TIME, ROUTER_CONFIG, WS_SENDER};
 use crate::config::Configuration;
 
 /// How long a requested close waits for the writer to send the close frame.
@@ -79,17 +79,12 @@ pub async fn run(
         package: String::new(),
         model: std::env::consts::ARCH.to_string(),
         protocol: 2,
-        features: String::new(),
+        features: super::version_features(),
     };
     let version_json = serde_json::to_string(&version_msg)?;
     debug!("Sending version message: {}", version_json);
     ws_write.send(Message::Text(version_json.into())).await?;
     *version_sent = true;
-
-    let session = {
-        let s = super::SESSION_COUNTER.read().unwrap();
-        *s
-    };
 
     // Spawn task to forward outgoing messages. It owns the write half, so it also sends
     // the close frame when a reconnect is requested.
@@ -154,7 +149,7 @@ pub async fn run(
         match msg {
             Message::Text(text) => {
                 if let Err(e) =
-                    handle_text_message(&text, &tx, gateway_id, session, conf).await
+                    handle_text_message(&text, &tx, gateway_id, conf).await
                 {
                     error!("Handle text message error: {}", e);
                 }
@@ -181,7 +176,6 @@ async fn handle_text_message(
     text: &str,
     tx: &mpsc::UnboundedSender<String>,
     _gateway_id: &str,
-    session: u8,
     _conf: &Configuration,
 ) -> Result<()> {
     // Raw-payload logging. Deliberately commented out: `logging::setup()` applies a
@@ -245,7 +239,9 @@ async fn handle_text_message(
                 }
             };
 
-            match downlink::handle_dnmsg(&msg, &rc, session).await {
+            // The session in force now, not when the connection opened: the backend may
+            // have restarted to apply a channel plan since.
+            match downlink::handle_dnmsg(&msg, &rc, session::current()).await {
                 Ok(Some(dntxed_json)) => {
                     tx.send(dntxed_json)
                         .map_err(|e| anyhow!("Send dntxed error: {}", e))?;
@@ -278,7 +274,7 @@ async fn handle_text_message(
                 }
             };
 
-            if let Err(e) = downlink::handle_dnsched(&msg, &rc, session).await {
+            if let Err(e) = downlink::handle_dnsched(&msg, &rc, session::current()).await {
                 error!("Handle dnsched error: {}", e);
             }
         }
@@ -291,10 +287,12 @@ async fn handle_text_message(
                 *mux_time = Some(mt);
             }
 
-            // If server provides xtime + gpstime, update our GPS offset.
-            if let (Some(xtime), Some(gpstime)) = (msg.xtime, msg.gpstime) {
-                timesync::update_gps_offset(xtime, gpstime);
-            }
+            // stationd sends no timesync requests and keeps no GPS offset: Class B timing
+            // goes to the backend as GPS time, and the backend's own GPS handles it.
+            debug!(
+                "Ignoring timesync response, xtime: {:?}, gpstime: {:?}",
+                msg.xtime, msg.gpstime
+            );
         }
 
         "error" => {
@@ -311,4 +309,23 @@ async fn handle_text_message(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn timesync_response_is_ignored() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let conf = Configuration::default();
+        let response = r#"{"msgtype":"timesync","txtime":1000,"gpstime":1356000000000000,"xtime":281474976710656,"MuxTime":1700000000.5}"#;
+        handle_text_message(response, &tx, "0016c001ff10a235", &conf)
+            .await
+            .unwrap();
+        assert!(rx.try_recv().is_err(), "nothing is sent back");
+        // Its MuxTime is still kept for the RefTime echo; nothing else is stored.
+        assert_eq!(*LAST_MUX_TIME.read().unwrap(), Some(1700000000.5));
+        *LAST_MUX_TIME.write().unwrap() = None;
+    }
 }

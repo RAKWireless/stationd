@@ -282,6 +282,36 @@ impl Handle {
         Ok(tmst)
     }
 
+    /// Pushes a `PUSH_DATA` holding only a `stat` object, with `lati`, `long` and `alti`
+    /// when a location is given, as a packet forwarder with a GPS (or `fake_gps`) does.
+    pub async fn push_stat(&self, location: Option<(f64, f64, f64)>) -> Result<()> {
+        let packet = {
+            let mut s = self.state();
+            s.token = s.token.wrapping_add(1);
+            // The packet forwarder's `stat.time` format.
+            let time = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC").to_string();
+            let mut stat = json!({
+                "time": time,
+                "rxnb": s.uplinks,
+                "rxok": s.uplinks,
+                "rxfw": s.uplinks,
+                "ackr": 100.0,
+                "dwnb": 0,
+                "txnb": 0,
+            });
+            if let Some((lat, lon, alt)) = location {
+                stat["lati"] = json!(lat);
+                stat["long"] = json!(lon);
+                stat["alti"] = json!(alt);
+            }
+            println!("stat pushed, location {:?}", location);
+            header(PUSH_DATA, s.token, s.gateway_eui, json!({ "stat": stat }).to_string().as_bytes())
+        };
+        let socket = self.socket.lock().unwrap().clone();
+        socket.send_to(&packet, self.opts.target).await?;
+        Ok(())
+    }
+
     /// Sends a `PULL_DATA` now, outside the regular interval. A forwarder learns where to
     /// send downlinks from the last `PULL_DATA`, so one sent before it was listening is lost
     /// until the next interval.

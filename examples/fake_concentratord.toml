@@ -72,3 +72,12 @@ restart_on_configuration = false
   # Delay before each SendDownlinkFrame reply (milliseconds). Commands are handled one at a
   # time, so a slow reply also holds up the commands behind it.
   response_delay_ms = 0
+
+
+# Gateway stats configuration.
+[stats]
+
+  # [latitude, longitude, altitude] sent with source GPS in every gateway stats message, as
+  # Concentratord does with a GPS fix, or with static coordinates in its configuration.
+  # Unset: no location.
+  # location = [52.0, 4.3, 10.0]

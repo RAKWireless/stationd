@@ -23,8 +23,36 @@ All notable changes to this project are documented here.
   use. `update-info` reports the CUPS and TC URIs in use rather than the configured ones.
   The CRC of a set with a missing element (token mode, or no client certificate) changes
   once, so a CUPS server may send that set again at the first check after the upgrade.
+- **`xtime` no longer goes back when the concentrator counter wraps.** The 32-bit
+  microsecond counter wraps every 71.6 minutes; within a session it is now extended past
+  the wrap. Until the first wrap of a session the value is the same as before.
+- **A backend restart starts a new session.** A Concentratord restart (seen on its event
+  socket, even with no uplink) or a packet forwarder restart (seen as a jump in `tmst`)
+  closes the LNS connection, and the next one starts a new session and receives the
+  channel plan again. The restart Concentratord does to apply stationd's channel plan
+  switches the session on the open connection instead. Before, the session stayed the
+  same over a restart, so the LNS could time downlinks against a counter that had started
+  over.
+- The session tag in `xtime` is never 0.
+
+### Fixed
+- **A `dnmsg` answering an uplink of an earlier session is dropped**, with an error naming
+  both sessions, as Basic Station does. Before, it was sent with a timestamp from a counter
+  that had since restarted, so it went out at the wrong time or not at all.
+- **`RxDelay` 0 means 1 s**, as in LoRaWAN. Before, Class A and Class C downlinks with
+  `RxDelay` 0 were scheduled for RX1 at the uplink's own time. A missing `RxDelay` still
+  means 1 s, now with a warning.
+
+### Removed
+- The GPS time offset learned from `timesync` responses, which nothing used. stationd
+  sends no `timesync` requests; a response is ignored apart from its `MuxTime`.
 
 ### Added
+- **`gps` in the `version` message's `features`** from the first LNS connection after the
+  backend delivered GPS time on an uplink, or a GPS location: Concentratord gateway
+  stats, an uplink location, or a UDP `stat` with coordinates. Static coordinates the
+  backend labels as GPS count too.
+- `fake_concentratord` can send a location in its gateway stats (`[stats] location`).
 - **Credentials and URIs sent by CUPS are applied.** X.509 TC credentials, CUPS
   credentials and the CUPS URI were saved but never used; now each set is validated,
   committed in one atomic step as a numbered generation in `credentials_dir`, and used

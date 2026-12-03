@@ -55,7 +55,7 @@ change.
 | `src/lns/websocket.rs` | WebSocket lifecycle, writer task, reconnect loop |
 | `src/lns/router_config.rs` | Applies `router_config` (channel plan, DR table) from LNS |
 | `src/lns/discovery.rs` | Router discovery (`GET /router-info`), EUI-64 → ID6 |
-| `src/lns/timesync.rs` | GPS time-sync request/response handling |
+| `src/lns/session.rs` | Session tag, the extended counter, backend reset detection (in place or by reconnecting) |
 | `src/backend/concentratord.rs` | ZMQ event/command sockets |
 | `src/backend/semtech_udp/mod.rs` | Semtech UDP packet forwarder backend |
 | `src/cups/mod.rs` | CUPS update loop: reports the sets in use, validates and commits updates |
@@ -71,11 +71,21 @@ change.
 ## xtime encoding
 
 ```
-xtime bits: [62:56] radio_unit=0 | [55:48] session counter | [47:0] count_us
+xtime bits: [62:56] radio_unit=0 | [55:48] session tag | [47:0] counter
 ```
 
-Assembled in `lns/uplink.rs::build_upinfo()`. Echoed back unchanged by the LNS in `dnmsg`.
-The session counter is an 8-bit value incremented on each reconnect (`SESSION_COUNTER`).
+- **Session tag**: 8 bits, never 0 (255 is followed by 1). A new session starts on each LNS
+  connection; on an unexpected backend counter reset, by reconnecting; and on the restart
+  Concentratord does to apply stationd's channel plan, in place on the open connection.
+- **Counter**: `epoch * 2^32 + count_us`, the backend's 32-bit counter extended within the
+  session, so `xtime` never goes back across a wrap. Before the first wrap it equals
+  `count_us`. It stays below 2^47; bit 47 marks counters synthesized for mesh-relayed
+  uplinks, which carry no timestamp.
+- A `dnmsg` timed from an xtime (Class A, Class C with xtime) whose tag is not the current
+  session is dropped, as Basic Station does.
+
+Composed in `lns::uplink_xtime()`; the tag, the counter base and reset detection live in
+`src/lns/session.rs`. Echoed back unchanged by the LNS in `dnmsg`.
 
 ## Integration testing
 

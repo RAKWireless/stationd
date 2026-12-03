@@ -115,6 +115,21 @@
 [[test]]
   name = "lns_der_credentials"
   required-features = ["concentratord"]
+[[test]]
+  name = "xtime_session"
+  required-features = ["concentratord"]
+[[test]]
+  name = "xtime_wrap"
+  required-features = ["concentratord"]
+[[test]]
+  name = "xtime_session_udp"
+  required-features = ["semtech_udp"]
+[[test]]
+  name = "gps_feature"
+  required-features = ["concentratord"]
+[[test]]
+  name = "gps_feature_udp"
+  required-features = ["semtech_udp"]
 
   # Debian packaging.
   [package.metadata.deb]

@@ -30,7 +30,7 @@ This document is aimed at developers who want to understand, maintain, or extend
    - [src/lns/uplink.rs](#srclnsuplinkrs)
    - [src/lns/downlink.rs](#srclnsdownlinkrs)
    - [src/lns/router\_config.rs](#srclnsrouter_configrs)
-   - [src/lns/timesync.rs](#srclnstimesyncrs)
+   - [src/lns/session.rs](#srclnssessionrs)
    - [src/cups/mod.rs](#srccupsmodrs)
    - [src/cups/client.rs](#srccupsclientrs)
    - [src/tls.rs](#srctlsrs)
@@ -108,9 +108,10 @@ The program runs a single Tokio multi-thread runtime. After startup, it spawns s
 Shared state between tasks is coordinated with:
 
 - **`std::sync::LazyLock`** — zero-cost lazy initialization of global state.
-- **`tokio::sync::RwLock`** — shared data read frequently, written rarely (router config, gateway ID, session counter).
+- **`tokio::sync::RwLock`** — shared data read frequently, written rarely (router config, gateway ID).
+- **`std::sync::Mutex`** in `lns::session` — the session tag and the counter base it extends, behind one lock so that a tag is never paired with a counter of another base.
 - **`std::sync::Mutex`** — wraps the ZMQ command socket, which must be accessed from a single thread at a time. Another, `credentials::store::STORE_LOCK`, serialises every access to the CUPS credential store.
-- **`tokio::sync::Notify`** — `lns::request_reconnect(reason)` asks the open LNS connection to close (code 1000) so that the loop reconnects, for example after a TC update from CUPS.
+- **`tokio::sync::Notify`** — `lns::request_reconnect(reason)` asks the open LNS connection to close (code 1000) so that the loop reconnects, for example after a TC update from CUPS or a backend counter reset.
 - **`tokio::sync::mpsc::unbounded_channel`** — decouples uplink/downlink producers from the WebSocket writer.
 
 Blocking operations (ZMQ receive, which is not async-native) are offloaded via `tokio::task::spawn_blocking` so they don't starve the async runtime.
@@ -288,15 +289,15 @@ The connection manager for the BasicStation LNS protocol. It holds the most glob
 | Global | Type | Purpose |
 |---|---|---|
 | `WS_SENDER` | `UnboundedSender<String>` | Queue outgoing WebSocket messages |
-| `SESSION_COUNTER` | `RwLock<u8>` | Incremented on each reconnect; embedded in `xtime` |
 | `ROUTER_CONFIG` | `RwLock<Option<RouterConfigState>>` | DR table from the LNS |
 | `LAST_MUX_TIME` | `RwLock<Option<f64>>` | Last `MuxTime` echo value |
 | `RECONNECT` | `Notify` | Wakes the open connection so that it closes and reconnects |
 | `RECONNECT_REASON` | `Mutex<Option<String>>` | Why, for the close's log line |
+| `BACKEND_GPS_SEEN` | `AtomicBool` | Set once the backend delivered GPS time or a GPS location; `version_features()` then returns `gps` |
 
 **Connection loop logic**:
-1. Increment `SESSION_COUNTER`.
-2. Register a reconnect waiter (`RECONNECT.notified()`, enabled) and drop any stale reason. This happens before the credentials are read, so a CUPS commit that lands while the connection is being set up still closes it.
+1. Start a new session: `session::start_new_session()` takes the next tag, clears the counter base and purges cached contexts of other sessions.
+2. Register a reconnect waiter (`RECONNECT.notified()`, enabled) and drop any stale reason (`watch_reconnects`). This happens before the credentials are read, so a CUPS commit or a backend reset that lands while the connection is being set up still closes it. A reset found between steps 1 and 2 found no waiter; `session::suspended()` shows it, and the attempt starts over.
 3. Read the TC set in effect with `credentials::effective(&conf, Category::Tc)`: the CUPS-provided generation if one is committed, otherwise the config files. Build the token headers and one rustls configuration with `tls::client_config`, and log their source and encodings.
 4. Run router discovery against `discovery_endpoint`, or else the TC URI in effect (`discovery_base`), to resolve the MUXS WebSocket URI.
 5. Connect and run the WebSocket session. On disconnect, wait `reconnect_interval` and loop.
@@ -307,16 +308,16 @@ The connection manager for the BasicStation LNS protocol. It holds the most glob
 
 Manages a single WebSocket session lifetime.
 
-**On connect**: sends a `version` message with station identity, firmware version, hardware model, and supported features. This is required by the BasicStation protocol before any other exchange.
+**On connect**: sends a `version` message with station identity, firmware version, hardware model, and supported features (`gps` once the backend has reported GPS, from `lns::version_features()`). This is required by the BasicStation protocol before any other exchange.
 
 **Message demultiplexer**: reads `msgtype` from every incoming JSON frame using the `GenericMessage` wrapper, then dispatches to the appropriate handler:
 
 | `msgtype` | Handler |
 |---|---|
 | `router_config` | Store DR table, send `GatewayConfiguration` to backend |
-| `dnmsg` | `downlink::handle_dnmsg()` |
-| `dnsched` | `downlink::handle_dnsched()` |
-| `timesync` | `timesync::update_gps_offset()`, reply with `TimesyncRequest` |
+| `dnmsg` | `downlink::handle_dnmsg()`, with the session in force when it is handled (`session::current()`) |
+| `dnsched` | `downlink::handle_dnsched()`, likewise |
+| `timesync` | Keep its `MuxTime`, log at debug; nothing else (no GPS offset is kept) |
 | `error` | Log at WARN level |
 
 **Write task**: a separate Tokio task drains the `WS_SENDER` channel and writes messages to the socket. Decoupling reads from writes prevents a slow write from blocking uplink handling.
@@ -363,13 +364,14 @@ Converts a `gw::UplinkFrame` (protobuf) to a BasicStation JSON uplink message (`
 
 **EUI byte order**: LoRaWAN EUIs are transmitted over-the-air in little-endian order. The `eui_from_le_bytes()` helper reverses them to the big-endian string format expected by BasicStation (`"XX-XX-XX-XX-XX-XX-XX-XX"`).
 
-**xtime encoding**: the `xtime` field used throughout BasicStation carries both a session identifier and a microsecond timestamp:
+**xtime encoding**: the `xtime` field used throughout BasicStation carries both a session identifier and a microsecond timestamp. `lns::uplink_xtime()` composes it before `frame_to_json()` is called:
 ```
-bits [55:48] = session counter (incremented on reconnect)
-bits [47:0]  = count_us (from rx_info.context, big-endian u32 zero-extended)
+bits [55:48] = session tag (never 0; see src/lns/session.rs)
+bits [47:0]  = epoch * 2^32 + count_us, extended within the session (count_us from
+               rx_info.context, big-endian u32); bit 47 marks synthesized mesh counters
 ```
 
-This encoding allows the LNS to detect when a reconnection has occurred (session byte changed) and correlate downlink timing back to the original uplink.
+This encoding allows the LNS to detect when the counter base changed (session byte changed) and correlate downlink timing back to the original uplink. `gpstime` comes from the backend's `time_since_gps_epoch`, or 0 without it.
 
 **DR mapping**: `modulation_to_dr()` looks up the `(SF, BW_kHz)` pair in the `ROUTER_CONFIG` DR table. If not found it returns `-1`, which signals an unknown data rate to the LNS.
 
@@ -385,7 +387,9 @@ Converts BasicStation `dnmsg`/`dnsched` JSON to `gw::DownlinkFrame` protobuf and
 | `1` | B | GPS epoch (`gpstime` field) |
 | `2` | C | If `xtime` present: RX1+RX2 delay; if absent: immediate on RX2 |
 
-**Class A** generates two `DownlinkFrameItem` entries (RX1 and RX2). The `context` field is extracted from bits `[47:0]` of `xtime` and passed to the backend so the hardware can compute the precise transmit timestamp.
+**Session check**: a `dnmsg` timed from an `xtime` (Class A, or Class C with an `xtime`) whose tag isn't the current session is dropped first, with an error naming both sessions: its counter belongs to a base that no longer exists. No backend command and no `dntxed` follow.
+
+**Class A** generates two `DownlinkFrameItem` entries (RX1 and RX2). The `context` field is extracted from the low 32 bits of `xtime` and passed to the backend so the hardware can compute the precise transmit timestamp. `RxDelay` 0 or absent means 1 s (`rx_delay_secs`); absent is warned about.
 
 **`handle_dnsched()`** handles multicast scheduling. Each entry in the schedule array becomes its own `DownlinkFrame` sent to the backend.
 
@@ -407,15 +411,15 @@ Manages the DR (Data Rate) table received from the LNS and translates it to hard
 
 **`to_gateway_configuration()`** translates the full `RouterConfig` to a `gw::GatewayConfiguration` protobuf sent to the backend (Concentratord) so the hardware reconfigures its radio channels to match the LNS's channel plan. This is called every time a `router_config` message is received.
 
-### src/lns/timesync.rs
+### src/lns/session.rs
 
-Handles the BasicStation time synchronization exchange. The GPS time offset is stored as `Option<i64>` (microseconds) in a `LazyLock<RwLock<...>>` global.
+The session tag and the counter base of the `xtime` values stationd reports, in one `SessionState` behind one lock.
 
-When a `timesync` message arrives from the LNS:
-1. The GPS offset is updated: `gpstime - xtime`.
-2. A `TimesyncRequest` reply is queued to echo the `txtime`.
+- **`TimeBase::observe(raw, now)`** extends the backend's 32-bit counter. Wraps are counted from the time that passed since the last in-order uplink (the anchor), so a gap longer than one wrap period still gives the right counter. A counter that moved by more than 2 s plus 100 ppm from the time that passed is a reset. The anchor only moves forward, so a duplicate or out-of-order uplink keeps its own counter.
+- **New sessions**: `start_new_session()` on each LNS connection. `base_changed()` on a reset (a counter jump, the Concentratord event socket reconnecting, or the 2^47 limit): inside `EXPECTED_RESTART_WINDOW` after stationd applied a channel plan (`expect_backend_restart()`, called by the Concentratord backend before `SetGatewayConfiguration`), the session switches in place; otherwise it is suspended, uplinks are dropped, and `lns::request_reconnect()` reopens the connection. A socket reconnect within 5 s of a counter jump is the same restart, seen twice.
+- **`now()`** returns the tag and an estimate of the counter now, from one lock, for messages that need an `xtime` of the current session without an uplink to echo. The estimate is a label, never a schedule.
 
-`get_gps_offset()` is called by `uplink.rs` when building `gpstime` for uplink frames, converting the concentrator's internal microsecond counter to GPS epoch time.
+The Concentratord backend watches its event socket with a ZMQ socket monitor (`inproc://stationd-event-monitor`, a PAIR socket): a disconnect followed by a connect is a restart, even with no uplink to show it.
 
 ### src/cups/mod.rs
 

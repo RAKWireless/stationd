@@ -330,14 +330,37 @@ impl Handle {
     }
 
     pub fn publish_stats(&self) {
+        self.publish_stats_inner(None);
+    }
+
+    /// Publishes gateway stats carrying a location with source GPS, as Concentratord does
+    /// with a GPS fix, and also with static coordinates from its configuration.
+    pub fn publish_stats_with_location(&self, lat: f64, lon: f64, alt: f64) {
+        self.publish_stats_inner(Some(chirpstack_api::common::Location {
+            latitude: lat,
+            longitude: lon,
+            altitude: alt,
+            source: chirpstack_api::common::LocationSource::Gps.into(),
+            accuracy: 0.0,
+        }));
+    }
+
+    fn publish_stats_inner(&self, location: Option<chirpstack_api::common::Location>) {
         let gateway_id = self.state().opts.gateway_id.clone();
+        match &location {
+            Some(l) => println!(
+                "gateway stats published, location {} {} {} (GPS)",
+                l.latitude, l.longitude, l.altitude
+            ),
+            None => println!("gateway stats published"),
+        }
         let event = gw::Event {
             event: Some(gw::event::Event::GatewayStats(gw::GatewayStats {
                 gateway_id,
+                location,
                 ..Default::default()
             })),
         };
-        println!("gateway stats published");
         let _ = self.control.send(Control::Publish(event.encode_to_vec()));
     }
 

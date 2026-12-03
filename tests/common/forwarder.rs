@@ -419,7 +419,9 @@ async fn boot(setup: &Setup, tmp: &std::path::Path, logs: &'static logs::Capture
 
 /// Waits until the forwarder has taken the `router_config` of its new connection: for
 /// Concentratord, until the fake has applied one more configuration (and, with restart on
-/// configuration, restarted and seen the forwarder subscribe again).
+/// configuration, restarted, seen the forwarder subscribe again, and the forwarder has
+/// switched its session for that restart, so that a test's own restart is never mistaken
+/// for the expected one).
 async fn wait_configured(
     logs: &'static logs::Capture,
     #[cfg(feature = "concentratord")] concentratord: Option<(&concentratord::Handle, (u32, u32))>,
@@ -436,6 +438,9 @@ async fn wait_configured(
             }
             c.wait_subscriber(STEP_TIMEOUT)
         })?;
+        if restart_on_configuration {
+            logs.wait_for("restarted to apply the channel plan", STEP_TIMEOUT).await?;
+        }
         return Ok(());
     }
 

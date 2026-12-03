@@ -253,9 +253,19 @@ async fn handle_push_data(state: &Arc<State>, data: &[u8], remote: &SocketAddr) 
             "Received gateway stats, rxnb: {}, rxok: {}, txnb: {}",
             stat.rxnb, stat.rxok, stat.txnb
         );
+        if stat_has_location(stat) {
+            crate::lns::note_backend_gps("location");
+        }
     }
 
     Ok(())
+}
+
+/// A `stat` with coordinates. The packet forwarder sends its GPS position here, and also
+/// its configured `fake_gps` coordinates; both count, as they can't be told apart. 0/0 is
+/// what it sends without either.
+fn stat_has_location(stat: &structs::Stat) -> bool {
+    stat.lati != 0.0 || stat.long != 0.0
 }
 
 async fn handle_pull_data(state: &Arc<State>, data: &[u8], remote: &SocketAddr) -> Result<()> {
@@ -375,4 +385,25 @@ async fn send_downlink_frame(
         .await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stat(extra: &str) -> structs::Stat {
+        serde_json::from_str(&format!(
+            r#"{{"time":"2026-12-03 10:00:00 UTC","rxnb":1,"rxok":1,"rxfw":1,"ackr":100.0,"dwnb":0,"txnb":0{}}}"#,
+            extra
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn udp_stat_location_counts_as_gps() {
+        assert!(stat_has_location(&stat(r#","lati":52.0,"long":4.3,"alti":10"#)));
+        assert!(stat_has_location(&stat(r#","lati":0.0,"long":4.3"#)));
+        assert!(!stat_has_location(&stat(r#","lati":0.0,"long":0.0,"alti":0"#)), "0/0 is no position");
+        assert!(!stat_has_location(&stat("")), "no coordinates at all");
+    }
 }

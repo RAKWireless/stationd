@@ -359,13 +359,6 @@ pub struct DnTxedMessage {
     pub gpstime: i64,
 }
 
-/// Timesync request (upstream).
-#[derive(Debug, Serialize)]
-pub struct TimesyncRequest {
-    pub msgtype: String,
-    pub txtime: i64,
-}
-
 /// Generic message wrapper for detecting msgtype.
 #[derive(Debug, Deserialize)]
 pub struct GenericMessage {

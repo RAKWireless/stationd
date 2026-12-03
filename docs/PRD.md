@@ -98,7 +98,7 @@ The binary runs on the Tokio multi-thread async runtime. Key concurrent tasks:
 | CUPS update loop | `tokio::spawn` | Periodic HTTPS update checks. |
 | Context cache sweep | `tokio::spawn` (optional) | Evicts expired entries from the `rx_info.context` cache every 30 s (only when `context_caching` is enabled). |
 
-Global state uses `LazyLock<RwLock<T>>` for read-heavy data (router config, gateway ID, session counter), `mpsc::UnboundedSender` for the WebSocket write queue, and `LazyLock<Mutex<HashMap>>` for the optional context cache. Every access to the CUPS credential store goes through one `std::sync::Mutex<()>`, so a reader never mixes two generations. A `tokio::sync::Notify` with a stored reason asks the open LNS connection to close and reconnect, for example after a TC update from CUPS.
+Global state uses `LazyLock<RwLock<T>>` for read-heavy data (router config, gateway ID), `mpsc::UnboundedSender` for the WebSocket write queue, and `LazyLock<Mutex<HashMap>>` for the optional context cache. Every access to the CUPS credential store goes through one `std::sync::Mutex<()>`, so a reader never mixes two generations. A `tokio::sync::Notify` with a stored reason asks the open LNS connection to close and reconnect, for example after a TC update from CUPS or a backend counter reset. The session tag and the counter base it extends live together behind one `Mutex` in `lns::session`, so a tag is never paired with a counter of another base.
 
 ## 5. Functional Requirements
 
@@ -113,7 +113,7 @@ Global state uses `LazyLock<RwLock<T>>` for read-heavy data (router config, gate
 | LNS-05 | Handle `dnmsg` (unicast downlink) for Class A, B, and C with RX1/RX2 windows. | Done |
 | LNS-06 | Handle `dnsched` (scheduled/multicast downlink). | Done |
 | LNS-07 | Send `dntxed` (TX confirmation) after downlink transmission. | Done |
-| LNS-08 | Implement `timesync` request/response for GPS time offset tracking. | Done |
+| LNS-08 | `timesync` request/response for GPS time offset tracking. stationd sends no `timesync` request and ignores a response apart from its `MuxTime`; no GPS offset is kept. Class B timing goes to the backend as GPS time. | Not implemented |
 | LNS-09 | Perform router discovery via `GET /router-info` with EUI-64 in ID6 format. | Done |
 | LNS-10 | Reconnect automatically on WebSocket disconnect with configurable interval. | Done |
 | LNS-11 | Attach gateway metadata (static and command-sourced) to uplink frames. | Done |
@@ -140,6 +140,7 @@ Global state uses `LazyLock<RwLock<T>>` for read-heavy data (router config, gate
 | BE-C05 | Push channel configuration via `SetGatewayConfiguration` command. | Done |
 | BE-C06 | Auto-reconnect ZMQ command socket on failure. | Done |
 | BE-C07 | Optionally cache the full `rx_info.context` blob on uplink (keyed by `xtime`) and restore it verbatim on the matching downlink; falls back to the 4-byte `count_us` encoding on a miss or when disabled. Enabled via `context_caching = true`. | Done |
+| BE-C08 | Detect Concentratord restarts from event-socket connection events (a disconnect, then a connect) and from counter jumps. The restart that applies stationd's own channel plan switches the session in place; any other restart reconnects to the LNS, which re-applies the plan. | Done |
 
 ### 5.4 Backend: Semtech UDP Packet Forwarder
 
@@ -150,6 +151,7 @@ Global state uses `LazyLock<RwLock<T>>` for read-heavy data (router config, gate
 | BE-S03 | Parse uplink frames with per-antenna RSSI/SNR, apply CRC filter, forward to LNS. | Done |
 | BE-S04 | Cache downlink frames and match with TX_ACK responses (60s expiry). | Done |
 | BE-S05 | Support fine timestamp and GPS time fields when available. | Done |
+| BE-S06 | Detect a packet forwarder restart from a jump in `tmst` and reconnect to the LNS to start a new session. | Done |
 
 ### 5.5 Authentication
 
@@ -251,17 +253,19 @@ Global state uses `LazyLock<RwLock<T>>` for read-heavy data (router config, gate
 
 ### 9.1 Unit Tests
 
-106 unit tests sit next to the code they cover:
+147 unit tests sit next to the code they cover:
 
-- **Semtech UDP structs** (`backend/semtech_udp/structs.rs`, 13): LoRa and FSK uplink parsing, GPS timing, fine timestamps and downlink frame formatting.
+- **Semtech UDP** (`backend/semtech_udp/`, 14): LoRa and FSK uplink parsing, GPS timing, fine timestamps and downlink frame formatting; a `stat` with coordinates counting as GPS.
 - **TLS** (`tls.rs`, 15): PEM and DER certificates and keys in every encoding, trailing bytes after a DER key, malformed PEM, the trust-anchor rule, errors that carry no key material.
 - **Credentials** (`credentials/`, 37): splitting CUPS blobs and their CRCs; the store's commit with a failure injected at every step, crash recovery, legacy import (including damaged stores), file modes; which set is in effect; the failure classification and warning.
-- **LNS state** (`lns/mod.rs`, 14): the context cache (hits, misses, expiry), `xtime` assembly including synthesized counters for mesh-relayed uplinks, the discovery base, and a refused connection not counting as a credential failure.
-- **Downlinks** (`lns/downlink.rs`, 13): context restoration for Class A and C, mesh detection and TX power, and the `xtime` offset probe.
+- **LNS state** (`lns/mod.rs`, 22): the context cache (hits, misses, expiry, the purge on a new session, the lookup across the counter wrap), `xtime` assembly including synthesized counters for mesh-relayed uplinks, the GPS rule for `features`, the reconnect waiter, the discovery base, and a refused connection not counting as a credential failure.
+- **Sessions** (`lns/session.rs`, 26): the counter extended across wraps and long gaps, out-of-order uplinks, reset detection at its tolerance and under 100 ppm drift, and how sessions change (in place, by reconnecting, the same restart seen twice).
+- **Downlinks** (`lns/downlink.rs`, 16): context restoration for Class A and C, mesh detection and TX power, the `xtime` offset probe, the session check and `RxDelay`.
+- **Uplinks** (`lns/uplink.rs`, 3): EUI formatting and `gpstime`. **WebSocket** (`lns/websocket.rs`, 1): a `timesync` response is ignored.
 - **Router configuration** (`lns/router_config.rs`, 5): region default EIRP and its clamping.
 - **Router discovery** (`lns/discovery.rs`, 2): EUI-64 to ID6 conversion.
 - **CUPS client** (`cups/client.rs`, 4): parsing of the binary `update-info` response, the URIs reported, the client built from DER and token sets.
-- **Firmware string** (`lib.rs`, 1), **EUI formatting** (`lns/uplink.rs`, 1) and the **config template** (`cmd/configfile.rs`, 1).
+- **Firmware string** (`lib.rs`, 1) and the **config template** (`cmd/configfile.rs`, 1).
 
 The store tests show the commit protocol's states under injected failures; what a power cut does depends on the filesystem.
 
@@ -271,8 +275,8 @@ The simulators live once, as engines under `tests/common/`, and are shared by th
 
 | Engine | Simulates |
 |---|---|
-| `concentratord.rs` | the Concentratord ZMQ API: time-based `count_us`, configurable per-item acks and reply delays, restarts (including the restart that follows a configuration) |
-| `udp_forwarder.rs` | a Semtech UDP packet forwarder: time-based `tmst`, `TX_ACK` error, warning, delay, drop and duplicate |
+| `concentratord.rs` | the Concentratord ZMQ API: time-based `count_us`, configurable per-item acks and reply delays, restarts (including the restart that follows a configuration), gateway stats with a location |
+| `udp_forwarder.rs` | a Semtech UDP packet forwarder: time-based `tmst`, `TX_ACK` error, warning, delay, drop and duplicate, `stat` with or without a location |
 | `lns.rs` | an LNS: router discovery and the MUXS WebSocket, over `ws://` or `wss://` with an optional client certificate requirement |
 | `cups.rs` | a CUPS server: the binary `update-info` response, credential sets in PEM or DER, over HTTP or HTTPS |
 
@@ -281,6 +285,8 @@ The harness (`tests/common/forwarder.rs`) runs stationd's real backends and LNS 
 - `tests/harness_smoke*.rs`: a round trip of `version`, `router_config` and an uplink over Concentratord, over `wss://` with a client certificate, and over Semtech UDP.
 - `tests/harness_contract*.rs`: the harness's own guarantees: recovery after a failed test, late replies discarded, restarts.
 - `tests/lns_der_credentials.rs`: the LNS over mutual TLS with every credential file in DER, and the certificate the fake LNS saw.
+- `tests/xtime_session*.rs`, `tests/xtime_wrap.rs`: sessions against a Concentratord that restarts to apply each configuration (the in-place switch, unexpected restarts with and without uplinks, the channel plan applied again, `dnmsg` of an earlier session dropped), a UDP forwarder restart, and `xtime` across the counter wrap.
+- `tests/gps_feature*.rs`: `gps` in `features` after a Concentratord stats location or a UDP `stat` location.
 - `tests/cups_update.rs`: CUPS cycles run in-process (`cups::run_update`) against `FakeCups`: credential rotation checked by the client certificate each server saw, URI redirection, CRC convergence, token sets, failure classification on real errors, and a scan of the logs for credential material. The fakes record the SHA-256 of each client certificate presented.
 - `tests/fake_engines.rs` and `tests/fake_servers.rs`: the fakes themselves, including the CUPS response checked against stationd's own parser and TLS handshakes refused for a missing or foreign client certificate.
 - `tests/pki_fixtures.rs`: the committed test PKI in `tests/fixtures/pki/` (regenerated by its `gen.sh`; public test material only).
@@ -341,7 +347,11 @@ make package/luci-app-stationd/compile
 | Area | Limitation |
 |---|---|
 | Graceful shutdown | The process blocks on SIGINT/SIGTERM and exits; in-flight downlinks are not drained. |
-| GPS detection | No mechanism to detect GPS availability at connect time; the `features` field in the version message is sent empty. |
+| GPS detection | `features` is `gps` from the first connection after the backend delivered GPS time on an uplink, or a location labelled GPS (Concentratord stats, uplink location, a UDP `stat` with coordinates). Static coordinates the backend labels as GPS count too, as they can't be told apart. The flag is never cleared. |
+| UDP forwarder restart | A restart with no uplinks after it goes unseen until the next uplink, whose `tmst` jump reveals it; that uplink is dropped. |
+| Reset detection | A counter reset is found on the counter path when the counter moves by more than 2 s plus 100 ppm from the time that passed. A reset that happens to land within that (about 1 in 1,000) is missed there; Concentratord restarts are also seen on the event socket. |
+| In-place session switch | A restart within 30 s of applying a channel plan is taken as the one the plan caused and switches the session without reconnecting. With a Concentratord build that doesn't restart to apply a plan, an unrelated restart inside that window is taken for the plan's: the session switches in place, and no reconnect applies the plan again. |
+| Remote event endpoint | With a `tcp://` event endpoint on another host, a network drop looks like a restart and causes an unnecessary reconnect. |
 | Self-update | CUPS update payloads are logged and ignored; the binary does not replace itself. The `sig_keys` CRCs are still reported. |
 | CUPS credentials | A CUPS-provided set that parses but can't connect is not rolled back. After 3 attempts in a row fail at TLS or authentication, the log names the restore commands; a server that still offers the set delivers it again. What a power cut during a commit leaves has not been tested on OpenWrt's overlay filesystem. |
 | Single gateway | Each instance serves one gateway; fleet management requires one process per gateway. |
@@ -352,6 +362,5 @@ make package/luci-app-stationd/compile
 
 - **Metrics / observability**: Expose Prometheus metrics (uplink/downlink counts, latency, reconnects).
 - **Additional backends**: SPI-based direct hardware access, MQTT bridge.
-- **GPS feature detection**: Query backend for GPS lock status and populate the `features` field.
 - **Integration test suite**: Automated end-to-end tests against a mock LNS WebSocket server.
 - **Configuration reload**: Watch config file for changes and apply without restart.

@@ -1,6 +1,6 @@
 use anyhow::Result;
 use chirpstack_api::{gw, pbjson_types};
-use log::{debug, info, warn};
+use log::{debug, error, info, warn};
 
 use super::messages::{DnTxedMessage, DownlinkMessage, DownlinkSchedule};
 use super::router_config::RouterConfigState;
@@ -10,7 +10,7 @@ use super::router_config::RouterConfigState;
 pub async fn handle_dnmsg(
     msg: &DownlinkMessage,
     rc: &RouterConfigState,
-    _session: u8,
+    session: u8,
 ) -> Result<Option<String>> {
     let dc = msg.dc.unwrap_or(0);
     let diid = msg.diid.unwrap_or(0);
@@ -25,6 +25,18 @@ pub async fn handle_dnmsg(
         "Received dnmsg, dC: {}, diid: {}, DevEui: {}",
         dc, diid, dev_eui
     );
+
+    // A downlink timed from an uplink's xtime is only valid on that uplink's counter base.
+    // After a backend restart the counter started over, so the same value would be a
+    // different moment, or one long past: drop it, as Basic Station does, rather than
+    // transmit at the wrong time. No backend command and no dntxed follow.
+    if let Some(xtime_session) = stale_session(msg, session) {
+        error!(
+            "Dropping dnmsg from an earlier session, diid: {}, DevEui: {}, xtime session: {}, current session: {}",
+            diid, dev_eui, xtime_session, session
+        );
+        return Ok(None);
+    }
 
     let downlink_frame = match dc {
         // Class A
@@ -57,6 +69,41 @@ pub async fn handle_dnmsg(
     };
 
     Ok(Some(serde_json::to_string(&dntxed)?))
+}
+
+/// The session of a `dnmsg`'s xtime, if the dnmsg is timed from it (Class A, or Class C
+/// with an xtime) and that session isn't `current`. Mesh-synthetic xtimes carry the tag in
+/// the same bits, so they follow the same rule.
+fn stale_session(msg: &DownlinkMessage, current: u8) -> Option<u8> {
+    let timed_by_xtime = match msg.dc.unwrap_or(0) {
+        0 => true,
+        2 => msg.xtime.is_some(),
+        _ => false,
+    };
+    let xtime = msg.xtime?;
+    let tag = ((xtime >> 48) & 0xFF) as u8;
+    (timed_by_xtime && tag != current).then_some(tag)
+}
+
+/// The RX1 delay in seconds, and whether `RxDelay` was missing. LoRaWAN has no 0 s delay:
+/// `RxDelay` 0 means 1 s, as does a missing one (Basic Station warns about that case).
+fn rx_delay_secs(rx_delay: Option<u8>) -> (u32, bool) {
+    match rx_delay {
+        None => (1, true),
+        Some(0) => (1, false),
+        Some(n) => (n as u32, false),
+    }
+}
+
+fn rx_delay_of(msg: &DownlinkMessage) -> u32 {
+    let (secs, missing) = rx_delay_secs(msg.rx_delay);
+    if missing {
+        warn!(
+            "dnmsg has no RxDelay, using 1 s, diid: {}",
+            msg.diid.unwrap_or(0)
+        );
+    }
+    secs
 }
 
 /// Process a dnsched from the LNS (multicast/beacon schedule).
@@ -230,7 +277,7 @@ fn build_class_a_downlink(
     rc: &RouterConfigState,
     phy_payload: &[u8],
 ) -> Result<gw::DownlinkFrame> {
-    let rx_delay = msg.rx_delay.unwrap_or(1) as u32;
+    let rx_delay = rx_delay_of(msg);
 
     // Extract concentrator counter from xtime (bits 47-0 contain count_us).
     // BasicStation protocol uses xtime for timing, not rctx.
@@ -362,7 +409,7 @@ fn build_class_c_downlink(
     // If xtime is present, this is a Class C response to an uplink (schedule like Class A).
     if let Some(xtime) = msg.xtime {
         let count_us = (xtime & 0x0000_FFFF_FFFF_FFFF) as u32;
-        let rx_delay = msg.rx_delay.unwrap_or(1) as u32;
+        let rx_delay = rx_delay_of(msg);
 
         debug!(
             "Class C downlink, xtime: {}, count_us: {}, rx_delay: {}, rctx: {:?}",
@@ -518,6 +565,69 @@ mod tests {
             xtime
         ))
         .unwrap()
+    }
+
+    fn rx1_delay_secs(frame: &gw::DownlinkFrame) -> i64 {
+        match frame.items[0].tx_info.as_ref().unwrap().timing.as_ref().unwrap().parameters {
+            Some(gw::timing::Parameters::Delay(ref d)) => d.delay.as_ref().unwrap().seconds,
+            ref other => panic!("not delay timing: {:?}", other),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // RxDelay and the session check
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn rx_delay_zero_maps_to_one() {
+        assert_eq!(rx_delay_secs(Some(0)), (1, false));
+        assert_eq!(rx_delay_secs(Some(1)), (1, false));
+        assert_eq!(rx_delay_secs(Some(5)), (5, false));
+
+        let _g = crate::lns::CACHE_TEST_LOCK.lock().unwrap();
+        crate::lns::clear_context_cache();
+        let rc = eu868_rc();
+        let mut msg = make_class_a_msg((1 << 48) | 0x0001_0000);
+        msg.rx_delay = Some(0);
+        let frame = build_class_a_downlink(&msg, &rc, &[0xDE, 0xAD]).unwrap();
+        assert_eq!(rx1_delay_secs(&frame), 1, "Class A RX1 is 1 s, not at the uplink's own time");
+        let mut msg = make_class_c_msg_with_xtime((1 << 48) | 0x0001_0000);
+        msg.rx_delay = Some(0);
+        let frame = build_class_c_downlink(&msg, &rc, &[0xDE, 0xAD]).unwrap();
+        assert_eq!(rx1_delay_secs(&frame), 1, "Class C with xtime likewise");
+    }
+
+    #[test]
+    fn rx_delay_absent_maps_to_one_with_warning() {
+        assert_eq!(rx_delay_secs(None), (1, true), "1 s, and flagged for the warning");
+        let _g = crate::lns::CACHE_TEST_LOCK.lock().unwrap();
+        crate::lns::clear_context_cache();
+        let mut msg = make_class_a_msg((1 << 48) | 0x0002_0000);
+        msg.rx_delay = None;
+        let frame = build_class_a_downlink(&msg, &eu868_rc(), &[0xDE, 0xAD]).unwrap();
+        assert_eq!(rx1_delay_secs(&frame), 1);
+    }
+
+    #[test]
+    fn session_check_covers_synthetic_xtime() {
+        let synthetic = |tag: u8| ((tag as i64) << 48) | crate::lns::SYNTHETIC_XTIME_FLAG | 12_345;
+        let msg = make_class_a_msg(synthetic(3));
+        assert_eq!(stale_session(&msg, 4), Some(3), "an old tag is refused");
+        assert_eq!(stale_session(&msg, 3), None, "the current tag is accepted");
+
+        // Plain xtimes and Class C with xtime follow the same rule.
+        assert_eq!(stale_session(&make_class_a_msg((7 << 48) | 99), 8), Some(7));
+        assert_eq!(stale_session(&make_class_c_msg_with_xtime((7 << 48) | 99), 8), Some(7));
+        assert_eq!(stale_session(&make_class_c_msg_with_xtime((8 << 48) | 99), 8), None);
+
+        // Class B is timed by GPS time, and Class C without xtime is sent at once: neither
+        // depends on the counter base.
+        let mut class_b = make_class_a_msg((7 << 48) | 99);
+        class_b.dc = Some(1);
+        assert_eq!(stale_session(&class_b, 8), None);
+        let mut class_c = make_class_c_msg_with_xtime(0);
+        class_c.xtime = None;
+        assert_eq!(stale_session(&class_c, 8), None);
     }
 
     // -----------------------------------------------------------------------
@@ -697,8 +807,8 @@ mod power_tests {
 
     #[test]
     fn test_direct_path_power_unchanged() {
-        // RQ-003d: the direct concentratord path keeps emitting 0 regardless of the
-        // resolved region power.
+        // The direct concentratord path keeps sending power 0, whatever the region's
+        // resolved power.
         assert_eq!(downlink_power(&rc_with_power(16), &[0x01, 0x02, 0x03, 0xf1]), 0);
     }
 }

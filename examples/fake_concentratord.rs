@@ -59,6 +59,16 @@ struct Config {
     uplink: UplinkConfig,
     #[serde(default)]
     downlink: DownlinkConfig,
+    #[serde(default)]
+    stats: StatsConfig,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct StatsConfig {
+    /// `[latitude, longitude, altitude]` reported with source GPS in every gateway stats
+    /// message; none when unset.
+    #[serde(default)]
+    location: Option<[f64; 3]>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -168,7 +178,14 @@ fn main() {
         config.restart_start_count_us,
         config.restart_on_configuration,
     );
-    println!("  Stats:        every {}s", config.stats_interval);
+    println!(
+        "  Stats:        every {}s{}",
+        config.stats_interval,
+        match config.stats.location {
+            Some([lat, lon, alt]) => format!(", location {} {} {} (GPS)", lat, lon, alt),
+            None => String::new(),
+        }
+    );
 
     let handle = Arc::new(Handle::spawn(options).unwrap_or_else(|e| panic!("Failed to start: {:#}", e)));
     println!("Event socket bound on {}", handle.event_endpoint());
@@ -203,7 +220,10 @@ fn main() {
         tick += 1;
 
         if config.stats_interval > 0 && tick % config.stats_interval == 0 {
-            handle.publish_stats();
+            match config.stats.location {
+                Some([lat, lon, alt]) => handle.publish_stats_with_location(lat, lon, alt),
+                None => handle.publish_stats(),
+            }
         }
 
         if config.uplink.interval > 0 && tick % config.uplink.interval == 0 {
