@@ -136,6 +136,12 @@
 [[test]]
   name = "downlink_txack_udp"
   required-features = ["semtech_udp"]
+[[test]]
+  name = "router_config_rejection"
+  required-features = ["concentratord"]
+[[test]]
+  name = "router_config_rejection_udp"
+  required-features = ["semtech_udp"]
 
   # Debian packaging.
   [package.metadata.deb]

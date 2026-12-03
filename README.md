@@ -24,7 +24,7 @@ This is a Rust implementation of the [LoRa Basics Station](https://github.com/lo
   - Downlink TX confirmation (`dntxed`) when the backend accepts a window (see [Downlink confirmation and LBT](#downlink-confirmation-and-lbt))
   - Sessions that follow backend restarts, and an `xtime` that never goes back across the
     counter wrap (see [Sessions and xtime](#sessions-and-xtime))
-  - Dynamic channel plan configuration via `router_config`
+  - Dynamic channel plan configuration via `router_config`, validated before use: a plan that is malformed, or that Concentratord could not run, is rejected with one error line, and the connection closes so that the LNS sends its plan again (rules in `docs/PRD.md`, LNS-03)
 - **CUPS Protocol**: HTTPS-based credential and configuration management
   - Periodic update checks with configurable intervals
   - URI and credential updates from the server, validated, then applied in one atomic step with the previous set kept as a backup

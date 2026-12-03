@@ -1,0 +1,41 @@
+{
+  "msgtype": "router_config",
+  "NetID": null,
+  "JoinEui": null,
+  "region": "US902",
+  "hwspec": "sx1301/1",
+  "freq_range": [902000000, 928000000],
+  "max_eirp": 30.0,
+  "DRs": [
+    [10, 125, 0],
+    [9, 125, 0],
+    [8, 125, 0],
+    [7, 125, 0],
+    [8, 500, 0],
+    [-1, 0, 0],
+    [-1, 0, 0],
+    [-1, 0, 0],
+    [12, 500, 1],
+    [11, 500, 1],
+    [10, 500, 1],
+    [9, 500, 1],
+    [8, 500, 1],
+    [7, 500, 1],
+    [-1, 0, 0],
+    [-1, 0, 0]
+  ],
+  "sx1301_conf": [{
+    "radio_0": { "enable": true, "type": "SX1257", "freq": 904300000, "rssi_offset": -166, "tx_enable": true, "tx_freq_min": 923000000, "tx_freq_max": 928000000 },
+    "radio_1": { "enable": true, "type": "SX1257", "freq": 905000000, "rssi_offset": -166, "tx_enable": false },
+    "chan_multiSF_0": { "enable": true, "radio": 0, "if": -400000 },
+    "chan_multiSF_1": { "enable": true, "radio": 0, "if": -200000 },
+    "chan_multiSF_2": { "enable": true, "radio": 0, "if": 0 },
+    "chan_multiSF_3": { "enable": true, "radio": 0, "if": 200000 },
+    "chan_multiSF_4": { "enable": true, "radio": 1, "if": -300000 },
+    "chan_multiSF_5": { "enable": true, "radio": 1, "if": -100000 },
+    "chan_multiSF_6": { "enable": true, "radio": 1, "if": 100000 },
+    "chan_multiSF_7": { "enable": true, "radio": 1, "if": 300000 },
+    "chan_Lora_std": { "enable": true, "radio": 0, "if": 300000, "bandwidth": 500000, "spread_factor": 8 },
+    "chan_FSK": { "enable": false }
+  }]
+}

@@ -316,7 +316,7 @@ Manages a single WebSocket session lifetime.
 
 | `msgtype` | Handler |
 |---|---|
-| `router_config` | Store DR table, send `GatewayConfiguration` to backend |
+| `router_config` | `router_config::accept()`: validate, send the `GatewayConfiguration` to the backend, and only then install the DR table in `ROUTER_CONFIG`. An unparseable, invalid or unapplied plan is logged once and returns `Flow::Reconnect` |
 | `dnmsg` | `downlink::handle_dnmsg()`, in a task of its own, with this connection's `Conn` |
 | `dnsched` | `downlink::handle_dnsched()`, likewise |
 | `timesync` | Keep its `MuxTime`, log at debug; nothing else (no GPS offset is kept) |
@@ -328,7 +328,7 @@ Manages a single WebSocket session lifetime.
 
 **Downlink tasks**: each `dnmsg` and `dnsched` is handled in its own task, so a backend slow to answer (a UDP forwarder that never sends `TX_ACK`) can't hold up the messages behind it. The task carries the connection it came in on (`downlink::Conn`: this connection's writer channel and an `open` flag). `run` closes it on every way out, so a task never sends a frame, or a `dntxed`, for a connection that has gone.
 
-**Reconnect requests**: the read loop selects on the next message and on the reconnect waiter. When the waiter fires, the writer task sends a Close frame with code 1000, `run()` returns `Ok`, and the connection loop reconnects with the credentials then in effect.
+**Reconnect requests**: the read loop selects on the next message and on the reconnect waiter. When the waiter fires, `close_connection()` closes the `Conn`, the writer task sends a Close frame with code 1000, `run()` returns `Ok`, and the connection loop reconnects with the credentials then in effect. A message handler that returns `Flow::Reconnect`, as the `router_config` arm does for a plan it can't use, takes the same path; the connection loop then clears `ROUTER_CONFIG` and reconnects after `reconnect_interval`, and the LNS sends its plan again.
 
 ### src/lns/discovery.rs
 
@@ -352,6 +352,7 @@ Notable patterns:
 - **`#[serde(rename = "...")]`** extensively: BasicStation uses `PascalCase` names (`DevEui`, `MuxTime`, `JoinEui`) which are mapped to idiomatic Rust snake_case fields.
 - **`null_as_empty_vec`**: a custom deserializer helper that treats a JSON `null` array field as an empty `Vec` rather than failing. Used for `RouterConfig::sx1301_conf` and similar optional lists.
 - `RouterConfig` carries the full channel plan: `DRs` is a `Vec<Vec<i32>>` of `[SF, BW_kHz, downlink_only]` triples. The `RouterConfigState` in `router_config.rs` parses this into a more ergonomic form.
+- The numeric fields of radios and channels (`freq`, `radio`, `if`, `bandwidth`, `spread_factor`, `datarate`) are `i64`, wider than any legal value, so that an out-of-range one reaches `router_config`'s validation, which names it, instead of failing inside serde.
 
 ### src/lns/uplink.rs
 
@@ -415,7 +416,11 @@ Manages the DR (Data Rate) table received from the LNS and translates it to hard
 - `dr_to_sf_bw()` — for downlink decoding.
 - `fsk_to_dr()` — finds FSK entry in the DR table (identified by `SF == 0`).
 
-**`to_gateway_configuration()`** translates the full `RouterConfig` to a `gw::GatewayConfiguration` protobuf sent to the backend (Concentratord) so the hardware reconfigures its radio channels to match the LNS's channel plan. This is called every time a `router_config` message is received.
+**`to_gateway_configuration()`** validates the `RouterConfig` and translates its one board to the `gw::GatewayConfiguration` sent to the backend, so the hardware reconfigures its radio channels to match the LNS's channel plan. Validation is the translation, not a pass in front of it, so the two can't disagree. Every value comes from the message, from the zero defaults the reference station also implies, or, for a missing FSK datarate, from LoRaWAN's 50 kbps. The first fault found is returned as a `RouterConfigError` that names the board, the radio or channel by its JSON key (`Place`, `ChannelKey`), and the value (`Invalid`). The rules are listed in `docs/PRD.md` (router_config validation); several come from what Concentratord does after it acknowledged a plan. `check_window()` keeps each channel inside its radio's window, which guarantees that Concentratord's radio allocation (`config/helpers.rs`) fits the plan on two radios. `concentratord_radio_centres()` works out the centres that allocation picks, and `check_radio_centres()` requires each inside a band the SX1250 calibrates for, as the HAL does when Concentratord starts the radios.
+
+**`accept()`** validates, has the backend apply the plan, and only then builds the `RouterConfigState`, so a plan that is invalid or not applied is never installed. It returns a `Rejection` (`Parse`, `Invalid`, `ApplyFailed`) whose `Display` is the one log line for it.
+
+The unit tests keep a verbatim copy of Concentratord v4.6.0's radio allocation and run it on the fixtures and on 10,000 generated plans: every plan the validation accepts must be placed on two radios, at centres inside the calibration bands, and the same centres as `concentratord_radio_centres()` found. If Concentratord changes its allocation, that copy and `concentratord_radio_centres()`, and maybe the window rule, have to follow.
 
 ### src/lns/session.rs
 

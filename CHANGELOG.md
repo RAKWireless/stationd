@@ -14,6 +14,8 @@ All notable changes to this project are documented here.
 - The session tag in `xtime` is never 0.
 - `dntxed` is sent only when the backend accepted a window, and reports that window's `DR` and `Freq`; a refused or failed downlink is logged instead.
 - Downlinks are handled concurrently, so a backend slow to answer no longer holds up the LNS messages behind them.
+- A `router_config` is validated before it is used; an unparseable or invalid plan, or one the backend does not accept, closes the LNS connection, which reconnects.
+- A missing LoRa standard bandwidth or spreading factor, or a missing FSK bandwidth, in `router_config` goes to the backend as 0, the radio's default, as in Basic Station.
 
 ### Added
 - CUPS-provided credentials and URIs are applied, committed atomically in `credentials_dir` with the previous generation kept as a backup.
@@ -38,6 +40,9 @@ All notable changes to this project are documented here.
 - A Concentratord ack for a different `downlink_id` is treated as a failure.
 - A `dntxed` for a Class B or immediate Class C downlink no longer carries `xtime` 0, which reset The Things Stack's session for later downlinks.
 - A failed or malformed `dnsched` entry no longer stops the rest of the schedule.
+- A `router_config` that fails translation or that Concentratord does not answer no longer leaves its DR table in use for uplinks and downlinks.
+- Channel plans that made Concentratord exit after accepting them are rejected: two boards, channels it can't place on two radios, radio centres or FSK values the HAL refuses.
+- A `router_config` channel on a radio other than 0 or 1 is rejected instead of being put on radio 1, and a frequency that doesn't fit in 32 bits is rejected instead of wrapping.
 - A downlink whose LNS connection has closed is no longer sent, and its result never reaches a later connection.
 - ZMQ calls on the Concentratord command path no longer block async worker threads.
 

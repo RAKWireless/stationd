@@ -112,38 +112,43 @@ pub struct Sx1301Conf {
     pub chan_fsk: Option<FskChannelConf>,
 }
 
+// The numeric fields of a radio or channel are read as `i64`, wider than any legal value,
+// so that an out-of-range one (`"radio": 300`, `"freq": -1`) reaches the validation in
+// `router_config`, which names the board, the radio or channel and the value. A narrower
+// type would fail inside serde, with a message that names none of them.
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct RadioConf {
     pub enable: Option<bool>,
-    pub freq: Option<u32>,
+    pub freq: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ChannelConf {
     pub enable: Option<bool>,
-    pub radio: Option<u8>,
+    pub radio: Option<i64>,
     #[serde(rename = "if")]
-    pub if_freq: Option<i32>,
+    pub if_freq: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct LoraStdChannelConf {
     pub enable: Option<bool>,
-    pub radio: Option<u8>,
+    pub radio: Option<i64>,
     #[serde(rename = "if")]
-    pub if_freq: Option<i32>,
-    pub bandwidth: Option<u32>,
-    pub spread_factor: Option<u32>,
+    pub if_freq: Option<i64>,
+    pub bandwidth: Option<i64>,
+    pub spread_factor: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct FskChannelConf {
     pub enable: Option<bool>,
-    pub radio: Option<u8>,
+    pub radio: Option<i64>,
     #[serde(rename = "if")]
-    pub if_freq: Option<i32>,
-    pub bandwidth: Option<u32>,
-    pub datarate: Option<u32>,
+    pub if_freq: Option<i64>,
+    pub bandwidth: Option<i64>,
+    pub datarate: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

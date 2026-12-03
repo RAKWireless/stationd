@@ -34,11 +34,37 @@ impl Drop for CloseOnDrop {
     }
 }
 
+/// What the read loop does after a message.
+#[derive(Debug, PartialEq, Eq)]
+enum Flow {
+    Continue,
+    /// Close the connection with code 1000, so that the connection loop reconnects.
+    Reconnect,
+}
+
+/// Closes the connection from this side: closes the `Conn`, so that the downlink tasks
+/// it spawned send nothing more, has the writer task send a close frame with code 1000,
+/// and gives it `CLOSE_TIMEOUT` to do so.
+async fn close_connection(
+    conn: &Conn,
+    close_tx: &mut Option<oneshot::Sender<()>>,
+    write_handle: &mut tokio::task::JoinHandle<()>,
+) {
+    conn.close();
+    if let Some(tx) = close_tx.take() {
+        let _ = tx.send(());
+    }
+    if tokio::time::timeout(CLOSE_TIMEOUT, &mut *write_handle).await.is_err() {
+        write_handle.abort();
+    }
+}
+
 /// Run the WebSocket connection to the LNS MUXS server.
 ///
 /// `connector` is the TLS configuration built from the credentials in effect. When
-/// `reconnect` fires, the connection is closed with code 1000 and `run` returns `Ok`, so
-/// that the connection loop reconnects. `version_sent` is set once the `version` message
+/// `reconnect` fires, or a message handler asks for it (a `router_config` that can't be
+/// used), the connection is closed with code 1000 and `run` returns `Ok`, so that the
+/// connection loop reconnects. `version_sent` is set once the `version` message
 /// is out: from then on the attempt counts as a successful connection.
 pub async fn run(
     conf: &Configuration,
@@ -141,13 +167,7 @@ pub async fn run(
                 let reason = super::take_reconnect_reason()
                     .unwrap_or_else(|| "reconnect requested".to_string());
                 warn!("Closing the LNS connection: {}", reason);
-                conn_guard.0.close();
-                if let Some(tx) = close_tx.take() {
-                    let _ = tx.send(());
-                }
-                if tokio::time::timeout(CLOSE_TIMEOUT, &mut write_handle).await.is_err() {
-                    write_handle.abort();
-                }
+                close_connection(&conn_guard.0, &mut close_tx, &mut write_handle).await;
                 return Ok(());
             }
         };
@@ -164,10 +184,15 @@ pub async fn run(
 
         match msg {
             Message::Text(text) => {
-                if let Err(e) =
-                    handle_text_message(&text, &conn, gateway_id, conf).await
-                {
-                    error!("Handle text message error: {}", e);
+                match handle_text_message(&text, &conn, gateway_id, conf).await {
+                    Ok(Flow::Continue) => {}
+                    // The message that asked for it has already logged why.
+                    Ok(Flow::Reconnect) => {
+                        close_connection(&conn_guard.0, &mut close_tx, &mut write_handle)
+                            .await;
+                        return Ok(());
+                    }
+                    Err(e) => error!("Handle text message error: {}", e),
                 }
             }
             Message::Close(_) => {
@@ -194,7 +219,7 @@ async fn handle_text_message(
     conn: &Conn,
     _gateway_id: &str,
     _conf: &Configuration,
-) -> Result<()> {
+) -> Result<Flow> {
     // Raw-payload logging. Deliberately commented out: `logging::setup()` applies a
     // single global `log::set_max_level`, so enabling `trace` here would also enable
     // trace for tokio/rustls/tungstenite. It also emits the DevEui and the pdu.
@@ -207,9 +232,19 @@ async fn handle_text_message(
 
     match generic.msgtype.as_str() {
         "router_config" => {
-            let rc: RouterConfig = serde_json::from_str(text)?;
+            // A plan that can't be used closes the connection, as the reference station
+            // does: an open connection that forwards nothing is harder to diagnose, and
+            // the LNS sends the plan again on the next connection, corrected or not. The
+            // reason is logged here, once.
+            let rc: RouterConfig = match serde_json::from_str(text) {
+                Ok(rc) => rc,
+                Err(e) => {
+                    error!("{}", router_config::Rejection::Parse(e));
+                    return Ok(Flow::Reconnect);
+                }
+            };
             info!(
-                "Received router_config, region: {}, channels: {}",
+                "Received router_config, region: {}, boards: {}",
                 rc.region,
                 rc.sx1301_conf.len()
             );
@@ -220,17 +255,17 @@ async fn handle_text_message(
                 *mux_time = Some(mt);
             }
 
-            // Build and store router config state.
-            let state = router_config::RouterConfigState::from_router_config(&rc);
-            {
-                let mut config_state = ROUTER_CONFIG.write().unwrap();
-                *config_state = Some(state);
-            }
-
-            // Translate to Concentratord configuration and apply.
-            let gw_config = router_config::to_gateway_configuration(&rc)?;
-            if let Err(e) = crate::backend::send_configuration_command(gw_config).await {
-                error!("Failed to send configuration to concentratord: {}", e);
+            // Uplinks and downlinks use the plan only once the backend has taken it, so the
+            // state is installed here, on success, and nowhere else.
+            match router_config::accept(&rc, crate::backend::send_configuration_command).await {
+                Ok(state) => {
+                    let mut config_state = ROUTER_CONFIG.write().unwrap();
+                    *config_state = Some(state);
+                }
+                Err(rejection) => {
+                    error!("{}", rejection);
+                    return Ok(Flow::Reconnect);
+                }
             }
         }
 
@@ -252,7 +287,7 @@ async fn handle_text_message(
                 Some(rc) => rc,
                 None => {
                     warn!("No router_config, dropping dnmsg");
-                    return Ok(());
+                    return Ok(Flow::Continue);
                 }
             };
 
@@ -284,7 +319,7 @@ async fn handle_text_message(
                 Some(rc) => rc,
                 None => {
                     warn!("No router_config, dropping dnsched");
-                    return Ok(());
+                    return Ok(Flow::Continue);
                 }
             };
 
@@ -320,7 +355,7 @@ async fn handle_text_message(
         }
     }
 
-    Ok(())
+    Ok(Flow::Continue)
 }
 
 #[cfg(test)]
@@ -339,5 +374,27 @@ mod tests {
         // Its MuxTime is still kept for the RefTime echo; nothing else is stored.
         assert_eq!(*LAST_MUX_TIME.read().unwrap(), Some(1700000000.5));
         *LAST_MUX_TIME.write().unwrap() = None;
+    }
+
+    #[tokio::test]
+    async fn router_config_that_cannot_be_used_closes_the_connection() {
+        // The fixture has no MuxTime, so these leave LAST_MUX_TIME alone.
+        let eu868 = include_str!("../../tests/fixtures/router_config/eu868.json");
+        let mut invalid: serde_json::Value = serde_json::from_str(eu868).unwrap();
+        invalid["sx1301_conf"][0]["chan_multiSF_3"]["radio"] = 2.into();
+        let mut unparseable = invalid.clone();
+        unparseable["sx1301_conf"][0]["chan_multiSF_3"]["radio"] = "x".into();
+
+        // Unparseable, invalid, and valid but not taken by the backend: no backend is set
+        // in unit tests, so applying fails. Each closes the connection and installs nothing.
+        for text in [unparseable.to_string(), invalid.to_string(), eu868.to_string()] {
+            let (tx, _rx) = mpsc::unbounded_channel::<String>();
+            let conf = Configuration::default();
+            let flow = handle_text_message(&text, &Conn::new(tx), "0016c001ff10a235", &conf)
+                .await
+                .unwrap();
+            assert_eq!(flow, Flow::Reconnect);
+            assert!(ROUTER_CONFIG.read().unwrap().is_none());
+        }
     }
 }

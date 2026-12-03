@@ -108,7 +108,7 @@ Global state uses `LazyLock<RwLock<T>>` for read-heavy data (router config, gate
 |---|---|---|
 | LNS-01 | Connect to LNS MUXS endpoint over WebSocket with TLS. | Done |
 | LNS-02 | Send `version` message on connect with station, firmware, model, and protocol fields. | Done |
-| LNS-03 | Receive and apply `router_config` (channel plan, DR table, frequency ranges). | Done |
+| LNS-03 | Receive and apply `router_config` (channel plan, DR table, frequency ranges). The plan is validated first (see [router_config validation](#router_config-validation)). An unparseable or invalid plan is not sent to the backend, and neither it nor a plan the backend does not accept is used: the connection closes (code 1000) and stationd reconnects after `reconnect_interval`. | Done |
 | LNS-04 | Forward uplinks as `jreq` (Join Request), `updf` (data), or `propdf` (proprietary) based on MHDR. | Done |
 | LNS-05 | Handle `dnmsg` (unicast downlink) for Class A, B, and C with RX1/RX2 windows. | Done |
 | LNS-06 | Handle `dnsched` (scheduled/multicast downlink). | Done |
@@ -117,6 +117,20 @@ Global state uses `LazyLock<RwLock<T>>` for read-heavy data (router config, gate
 | LNS-09 | Perform router discovery via `GET /router-info` with EUI-64 in ID6 format. | Done |
 | LNS-10 | Reconnect automatically on WebSocket disconnect with configurable interval. | Done |
 | LNS-11 | Attach gateway metadata (static and command-sourced) to uplink frames. | Done |
+
+#### router_config validation
+
+Concentratord acknowledges a channel plan before it applies it, then restarts with it and exits on any error. stationd's validation is therefore what keeps out a plan that would take the backend down. The rules come from the reference station's parser and from what Concentratord v4.6.0 and the SX1302 HAL it links do with a plan, and they apply on every backend:
+
+- `sx1301_conf` holds exactly one board, and `hwspec`, when present, is `sx1301/1`.
+- Every radio present has a `freq` that is absent, 0, or within 1–1000 MHz.
+- Each enabled channel (`enable: true`; a missing `enable` disables it) uses `radio` 0 or 1 (missing means 0). That radio must be present, not `enable: false` (a missing `enable` counts as enabled), and have a `freq` above 0.
+- The channel frequency, radio `freq` plus `if` (missing means 0), is positive, fits in 32 bits, and lies within `freq_range`, bounds included, when one is given.
+- The channel lies inside its radio's receive window: `|if| + BW/2` is at most half of 925, 1000 or 1100 kHz for a 125, 250 or 500 kHz channel, and of 925 kHz when no bandwidth is given. Concentratord places radios with these windows and ignores the plan's radio frequencies; a plan inside them always fits its two radios.
+- Every radio centre Concentratord will pick lies strictly inside a band the SX1250 radio calibrates for: 430–440, 470–510, 779–787, 863–870 or 902–928 MHz. Concentratord takes the channels in order of the highest centre that receives each (`freq - BW/2 + W/2`), and opens a radio at that centre for a channel no open radio receives; stationd works the centres out the same way. The SX1302 HAL calibrates every radio when Concentratord restarts with the plan and fails outside these bands, and every board Concentratord supports uses the SX1250. Every LoRaWAN region lies inside them, so only a channel near a band edge can be rejected.
+- A LoRa standard `bandwidth` that is given is 125, 250 or 500 kHz, and a given `spread_factor` is 7–12. A given FSK `bandwidth` is 125, 250 or 500 kHz, and a given `datarate` is 500–250000. A missing LoRa standard bandwidth or spreading factor, or a missing FSK bandwidth, goes to the backend as 0, and the radio HAL applies its default, as in the reference station. A missing FSK `datarate` is 50000, LoRaWAN's FSK rate.
+
+A rejected plan is logged as one error line naming the board, the radio or channel, and the value, for example `router_config rejected: board 0, chan_multiSF_3: radio 2 is not 0 or 1`. A plan Concentratord does not answer adds one `router_config not applied` line to the backend's own lines.
 
 ### 5.2 CUPS Protocol
 
@@ -359,6 +373,8 @@ make package/luci-app-stationd/compile
 | Single gateway | Each instance serves one gateway; fleet management requires one process per gateway. |
 | Class B beaconing | Beacon downlinks are forwarded via `dnsched` but no local beacon scheduling is performed. |
 | Backend hot-swap | Changing `backend.enabled` requires a restart. |
+| Channel plan applied | Concentratord acknowledges `SetGatewayConfiguration` before it restarts with the plan, and stationd uses the plan from that acknowledgement on. The validation keeps out every plan known to make that restart fail, for Concentratord v4.6.0 and the SX1302 HAL it links. A failure it doesn't foresee is not detected: Concentratord comes back with its own on-disk plan, and stationd keeps forwarding under the LNS's. |
+| Invalid channel plan | An LNS that keeps sending a plan stationd rejects keeps the gateway reconnecting every `reconnect_interval`, with one error line per attempt. This also happens on the Semtech UDP backend, which does not apply the plan but uses its data rates and frequency range. |
 
 ## 12. Future Considerations
 
