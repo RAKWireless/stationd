@@ -31,11 +31,12 @@ const WRAP: i64 = 1 << 32;
 /// How long after stationd applies a channel plan a Concentratord restart counts as the one
 /// that plan caused. Concentratord restarts to apply every configuration, so without this
 /// window every connection would see a "reset", reconnect, apply the plan again, and loop.
-/// The value must be measured against a real Concentratord: three times its restart time,
-/// at least 5 s and at most 30 s. The shorter it is, the smaller the chance that an
-/// unrelated restart falls inside it and is taken as expected.
+/// A restart slower than the window loops the same way. The shorter it is, the smaller the
+/// chance that an unrelated restart falls inside it and is taken as expected. So it is
+/// three times the slowest restart measured on a real Concentratord, kept within 5–30 s:
+/// Concentratord 4.7.1 with an SX1302 board over USB took 3.0–3.9 s in ten restarts.
 #[cfg_attr(not(feature = "concentratord"), allow(dead_code))]
-pub(crate) const EXPECTED_RESTART_WINDOW: Duration = Duration::from_secs(30);
+pub(crate) const EXPECTED_RESTART_WINDOW: Duration = Duration::from_secs(12);
 
 /// A socket reconnect this soon after a counter jump changed the base is the same restart,
 /// seen a second way.
