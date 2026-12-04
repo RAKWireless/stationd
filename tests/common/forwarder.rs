@@ -53,6 +53,11 @@ pub struct Setup {
     pub start_count_us: u32,
     pub restart_start_count_us: u32,
     pub tx_ack: udp_forwarder::TxAckPolicy,
+    /// The `router_config` the LNS sends on every connection, made afresh each time for a
+    /// current `MuxTime`.
+    pub router_config: fn() -> Value,
+    /// The fake Concentratord stamps uplinks with GPS time from the system clock.
+    pub gps_time: bool,
 }
 
 impl Setup {
@@ -69,6 +74,8 @@ impl Setup {
             start_count_us: 0,
             restart_start_count_us: 0,
             tx_ack: udp_forwarder::TxAckPolicy::default(),
+            router_config: msgs::eu868_router_config,
+            gps_time: false,
         }
     }
 
@@ -121,6 +128,16 @@ impl Setup {
 
     pub fn tweak(mut self, f: fn(&mut Configuration)) -> Setup {
         self.tweak = f;
+        self
+    }
+
+    pub fn router_config(mut self, f: fn() -> Value) -> Setup {
+        self.router_config = f;
+        self
+    }
+
+    pub fn gps_time(mut self, on: bool) -> Setup {
+        self.gps_time = on;
         self
     }
 }
@@ -235,7 +252,7 @@ impl Harness {
         if let Some(u) = &self.udp {
             u.set_tx_ack(self.setup.tx_ack.clone());
         }
-        self.lns.set_router_config(Some(msgs::eu868_router_config()));
+        self.lns.set_router_config(Some((self.setup.router_config)()));
 
         self.lns.clear();
         self.logs.clear();
@@ -301,7 +318,7 @@ async fn boot(setup: &Setup, tmp: &std::path::Path, logs: &'static logs::Capture
     let lns = lns::FakeLns::start(lns::Options {
         bind: None,
         tls: setup.lns_tls.clone(),
-        router_config: Some(msgs::eu868_router_config()),
+        router_config: Some((setup.router_config)()),
     })
     .await?;
 
@@ -330,6 +347,7 @@ async fn boot(setup: &Setup, tmp: &std::path::Path, logs: &'static logs::Capture
                 response_delay: setup.response_delay,
                 restart_start_count_us: setup.restart_start_count_us,
                 restart_on_configuration: setup.restart_on_configuration,
+                gps_time: setup.gps_time,
                 ..Default::default()
             })?;
             conf.backend.enabled = BackendType::Concentratord;

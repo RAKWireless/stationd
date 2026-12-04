@@ -25,6 +25,7 @@ This is a Rust implementation of the [LoRa Basics Station](https://github.com/lo
   - Sessions that follow backend restarts, and an `xtime` that never goes back across the
     counter wrap (see [Sessions and xtime](#sessions-and-xtime))
   - Dynamic channel plan configuration via `router_config`, validated before use: a plan that is malformed, or that Concentratord could not run, is rejected with one error line, and the connection closes so that the LNS sends its plan again (rules in `docs/PRD.md`, LNS-03)
+  - The EU868 duty cycle kept by stationd itself, for both backends, with Basic Station's band table and rule (see [EU868 duty cycle](#eu868-duty-cycle))
 - **CUPS Protocol**: HTTPS-based credential and configuration management
   - Periodic update checks with configurable intervals
   - URI and credential updates from the server, validated, then applied in one atomic step with the previous set kept as a backup
@@ -400,6 +401,92 @@ docker buildx build -f Dockerfile.release \
   --push -t rakwireless/stationd:latest .
 ```
 
+## EU868 duty cycle
+
+With an EU868 channel plan, stationd keeps the duty cycle itself, before a downlink reaches
+the backend, so the limit holds on either backend. The band table, the rule and the airtime
+are Basic Station's (LoRa Basics Station's `dutycycle.c`, as kept in
+[xoseperez/basicstation](https://github.com/xoseperez/basicstation)). Other regions are not
+checked.
+
+| Band | Frequencies | Up to | Duty cycle | Airtime in an hour |
+|---|---|---|---|---|
+| K | 863–865 MHz | 16 dBm | 0.1 % | 3.6 s |
+| L | 865–868 MHz | 16 dBm | 1 % | 36 s |
+| M | 868.0–868.6 MHz | 16 dBm | 1 % | 36 s |
+| N | 868.7–869.2 MHz | 16 dBm | 0.1 % | 3.6 s |
+| P | 869.4–869.65 MHz | 29 dBm | 10 % | 360 s |
+| Q | 869.7–870 MHz | 9 dBm | none | no limit |
+| Q | 869.7–870 MHz | 16 dBm | 1 % | 36 s |
+
+- **The rule.** A frame belongs to the first row whose range holds its frequency (the upper
+  end excluded) and that allows its power. It is sent only if its band's airtime in the
+  hour that ends with it, its own included, fits the band's budget. The hour is kept in
+  one-minute slots per band, so a band can reopen up to a minute later than an exact count
+  would allow, never earlier. A frame no row allows is never sent.
+- **Which window goes out.** A Class A or C downlink whose RX1 has no room goes out in RX2,
+  and its `dntxed` names RX2. When no window is left, nothing reaches the backend, no
+  `dntxed` is sent, and a warning names each window's band and why it was refused; the
+  windows read `DUTY_CYCLE_OVERFLOW`. Class B frames and `dnsched` entries are checked the
+  same way. A refused `dnsched` entry is logged, and the schedule goes on.
+- **The power that chooses the band.** Downlinks that aren't relayed by Gateway Mesh go to
+  the backend with power 0, which names no EIRP, so stationd chooses their band from the
+  EIRP Basic Station plans: 16 dBm, or 27 dBm on 869.4–869.65 MHz (both ends included),
+  each lowered to `router_config.max_eirp` when that is lower. Any `max_eirp` the LNS sends
+  counts, 0 included: with `max_eirp` 9 or less, frames on 869.7–870 MHz fall in the row
+  with no limit. The TX power stationd asks of Gateway Mesh uses the same field
+  differently: only a `max_eirp` above 0 lowers it.
+- **`nodc`.** `router_config.nodc: true` lifts the limit, as on Basic Station. A frame no
+  row allows is still refused, and airtime is still counted, so when `nodc` goes off again
+  the hour that passed is judged. stationd logs each change.
+- **When a frame counts.** From the moment the backend queues it, not once it is on air,
+  since stationd doesn't learn when that happens. While a downlink waits for the backend's
+  answer, its RX1 and RX2 both count, so that two downlinks handled at the same time can't
+  both take a band's last room. Then the window the backend accepted counts; a downlink it
+  refused counts nothing. When the answer leaves open whether the frame was queued (no
+  reply in time, or the send cut short), every window counts until it leaves the hour.
+  When the backend reports that nothing was sent (on Semtech UDP: no `PULL_DATA` from the
+  packet forwarder yet, or a `PULL_RESP` that couldn't be sent), the windows count nothing.
+- **When a frame can start.** Each frame gets the range of times at which it could go on
+  air, and is checked over every hour that can end while it is on air, with every queued
+  frame counted wherever in its range it could be:
+  - **Timed from an uplink** (Class A, Class C answering an uplink): at the backend's
+    counter for the uplink plus the delay, which stationd reckons from its estimate of the
+    backend's counter, within 2 s plus 100 ppm of the time since the last uplink. Before
+    the first uplink of a session, anywhere in the next 512 s.
+  - **At a GPS time** (Class B, `dnsched`): within 2 s of that time. stationd reads GPS time
+    from the latest uplink that carried one, if it came in the last 10 minutes, and
+    otherwise from the host clock. It warns when the two differ by more than 2 s.
+  - **Sent at once** (Class C with no uplink to answer): in the backend's first free slot,
+    which is no later than the frames the backend may hold ahead of it, and the beacons it
+    may schedule itself, allow.
+  - The ranges hold when the backend's queue holds only stationd's frames and its own
+    beacons (not so where Gateway Mesh runs, see below), when the host clock is within 2 s
+    of GPS time if no recent uplink carried GPS time, and when a downlink reaches the
+    backend within 420 ms. A wider range only makes stationd stricter.
+- **The hour lives as long as stationd.** It carries over LNS reconnects, new channel plans
+  and backend restarts, and starts empty when stationd starts, as on Basic Station and
+  Concentratord.
+- **No payload CRC on downlinks**, as LoRaWAN specifies and as Basic Station sends them,
+  unless the LNS sets `addcrc` in the `dnmsg` or the `dnsched` entry. The airtime follows.
+- **A window whose airtime can't be computed** (a spreading factor outside 7–12, or a
+  bandwidth other than 125, 250 or 500 kHz) is dropped, with a log line.
+- **Gateway Mesh.** Downlinks relayed by [ChirpStack Gateway
+  Mesh](#4-gateway-mesh) are neither checked nor counted: Gateway Mesh sends a mesh packet
+  of its own in their place, on a frequency, power and data rate stationd doesn't see.
+  Gateway Mesh also sends frames that never pass through stationd. On a Gateway Mesh border
+  gateway, turn on Concentratord's `ENFORCE_DC`, which is the only limit on those frames.
+- **Concentratord's `ENFORCE_DC`.** For the traffic stationd has counted since it started,
+  `ENFORCE_DC` refuses nothing stationd let through. It also counts what stationd can't
+  see: the hour before stationd restarted, Gateway Mesh's frames, and the backend's
+  beacons. It chooses a band for power 0 by its own rule, never stricter than stationd's.
+  Leave it as you have it, except on a Gateway Mesh border gateway, as above.
+- **Compared with Basic Station.** Given the same traffic, stationd is at most stricter.
+  Counting a frame from when it is queued, it may move a later frame to RX2, or refuse it,
+  while an earlier frame waits; Basic Station counts a frame once it is on air and checks
+  it again at its start. stationd doesn't claim the same frames on air.
+  `tests/fixtures/dutycycle/` holds the cases both are checked against.
+
 ## Sessions and xtime
 
 Every uplink carries an `xtime`: a session tag in bits 48-55 and a counter in bits 0-47. The
@@ -430,6 +517,8 @@ Station does.
 src/
 ├── main.rs                 # Entry point, CLI, signal handling
 ├── lib.rs                  # Module declarations
+├── airtime.rs              # LoRa and FSK airtime, ported from Basic Station (Semtech BSD-3)
+├── dutycycle.rs            # EU868 bands, one-minute slots, pending frames and reservations
 ├── config.rs               # TOML configuration structures
 ├── logging.rs              # stdout/syslog setup
 ├── metadata.rs             # Gateway metadata collection
@@ -452,6 +541,7 @@ src/
 │   ├── router_config.rs    # Channel plan translation
 │   ├── uplink.rs           # Uplink frame conversion
 │   ├── downlink.rs         # Downlink frame conversion
+│   ├── dutycycle.rs        # Duty cycle at the backend call: start ranges, admit, settle
 │   └── session.rs          # Session tag, extended counter, backend reset detection
 ├── cups/
 │   ├── mod.rs              # CUPS update loop, validation and commit of updates
@@ -559,13 +649,18 @@ deployment, remote gateways relay uplinks to a border gateway via LoRa concentra
 communication. The border gateway runs Gateway Mesh between Concentratord and
 stationd, which forwards the aggregated traffic to the LNS. Requires
 `context_caching = true` so that the full `rx_info.context` blob (carrying mesh relay
-metadata) is preserved through the uplink/downlink round-trip.
+metadata) is preserved through the uplink/downlink round-trip. stationd doesn't check the
+duty cycle of mesh-relayed downlinks: turn on Concentratord's `ENFORCE_DC` on the border
+gateway (see [EU868 duty cycle](#eu868-duty-cycle)).
 
 ![Gateway Mesh](assets/topology-4-gateway-mesh.svg)
 
 ## License
 
-MIT
+MIT. Two files carry code from other projects under their own notices:
+`src/airtime.rs` (Semtech, 3-clause BSD) and `src/dutycycle.rs` (ChirpStack Concentratord,
+MIT). Their texts are in `THIRD-PARTY-NOTICES`, which the `.deb`, `.ipk` and Docker image
+install next to `LICENSE` in `/usr/share/doc/stationd/`.
 
 ## Related Projects
 

@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 
 use super::messages::{DnTxedMessage, DownlinkMessage, DownlinkSchedule, ScheduleEntry};
 use super::router_config::RouterConfigState;
-use super::session;
+use super::{dutycycle, session};
 
 /// What a transmit window is, for the LNS and for log lines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,7 +114,27 @@ pub(crate) enum TxOutcome {
 
 /// Sends one planned downlink and classifies the result. Every downlink frame, `dnmsg` or
 /// `dnsched` entry, reaches the backend through here, at most once.
-pub(crate) async fn transmit(planned: &PlannedDownlink, conn: &Conn) -> TxOutcome {
+///
+/// The EU868 duty cycle is applied here, after the checks that send nothing and right
+/// before the backend: windows without room are dropped, the others reserved, and the
+/// reservation settled by the backend's answer. The outcome is in the caller's windows,
+/// with the dropped ones reading `DUTY_CYCLE_OVERFLOW`.
+pub(crate) async fn transmit(planned: &PlannedDownlink, conn: &Conn, rc: &RouterConfigState) -> TxOutcome {
+    transmit_with(planned, conn, rc, dutycycle::tracker(), crate::backend::send_downlink_frame).await
+}
+
+/// `transmit`, with the airtime tracker and the backend call given.
+pub(crate) async fn transmit_with<F, Fut>(
+    planned: &PlannedDownlink,
+    conn: &Conn,
+    rc: &RouterConfigState,
+    tracker: &'static std::sync::Mutex<crate::dutycycle::Tracker>,
+    send: F,
+) -> TxOutcome
+where
+    F: FnOnce(gw::DownlinkFrame) -> Fut,
+    Fut: std::future::Future<Output = Result<gw::DownlinkTxAck>>,
+{
     let diid = planned.frame.downlink_id;
     if !conn.is_open() {
         info!("LNS connection closed, downlink not sent, diid: {}", diid);
@@ -135,13 +155,23 @@ pub(crate) async fn transmit(planned: &PlannedDownlink, conn: &Conn) -> TxOutcom
     if planned.frame.items.is_empty() {
         return TxOutcome::Empty;
     }
-    match crate::backend::send_downlink_frame(planned.frame.clone()).await {
+    // Dropped while the backend call is pending, `admitted` keeps its reservation: the
+    // frame may have been queued.
+    let mut admitted = dutycycle::admit(tracker, planned, rc);
+    if admitted.planned.frame.items.is_empty() {
+        let outcome = admitted.refused_by_duty_cycle();
+        admitted.settle(&outcome);
+        return outcome;
+    }
+    let outcome = match send(admitted.planned.frame.clone()).await {
         Err(e) => TxOutcome::Failed(e),
-        Ok(ack) => match accepted_window(&ack, planned.frame.items.len()) {
+        Ok(ack) => match accepted_window(&ack, admitted.planned.frame.items.len()) {
             Some(index) => TxOutcome::Sent { index, ack },
             None => TxOutcome::Refused { ack },
         },
-    }
+    };
+    admitted.settle(&outcome);
+    admitted.to_caller(outcome)
 }
 
 /// The item the backend accepted: the first with status OK. A status beyond the frame's
@@ -283,7 +313,7 @@ pub(crate) async fn handle_dnmsg(
         }
     };
 
-    match transmit(&planned, &conn).await {
+    match transmit(&planned, &conn, &rc).await {
         TxOutcome::Sent { index, ack } => {
             let window = planned.windows[index];
             let dntxed = dntxed_json(&msg, diid, &dev_eui, &window)?;
@@ -368,7 +398,7 @@ pub(crate) async fn handle_dnsched(msg: DownlinkSchedule, rc: RouterConfigState,
         let gpstime = entry.gpstime.unwrap_or(0);
 
         debug!("Sending scheduled downlink, freq: {}, DR: {}", freq, dr);
-        match transmit(&planned, &conn).await {
+        match transmit(&planned, &conn, &rc).await {
             TxOutcome::Sent { .. } => {
                 debug!("dnsched entry {} accepted, Freq: {}, DR: {}", index, freq, dr)
             }
@@ -418,15 +448,7 @@ fn build_scheduled_downlink(entry: &ScheduleEntry, rc: &RouterConfigState) -> Re
         tx_info: Some(gw::DownlinkTxInfo {
             frequency: freq,
             power: 0,
-            modulation: Some(gw::Modulation {
-                parameters: Some(gw::modulation::Parameters::Lora(gw::LoraModulationInfo {
-                    bandwidth: bw_hz,
-                    spreading_factor: sf,
-                    code_rate: gw::CodeRate::Cr45.into(),
-                    polarization_inversion: true,
-                    ..Default::default()
-                })),
-            }),
+            modulation: Some(downlink_lora(sf, bw_hz, entry.addcrc)),
             timing: Some(gps_timing(gpstime)),
             ..Default::default()
         }),
@@ -591,8 +613,7 @@ fn build_class_a_downlink(
             items.push(build_downlink_item(
                 phy_payload,
                 rx1_freq,
-                sf,
-                bw_hz,
+                downlink_lora(sf, bw_hz, msg.addcrc),
                 gw::Timing {
                     parameters: Some(gw::timing::Parameters::Delay(gw::DelayTimingInfo {
                         delay: Some(pbjson_types::Duration {
@@ -613,8 +634,7 @@ fn build_class_a_downlink(
             items.push(build_downlink_item(
                 phy_payload,
                 rx2_freq,
-                sf,
-                bw_hz,
+                downlink_lora(sf, bw_hz, msg.addcrc),
                 gw::Timing {
                     parameters: Some(gw::timing::Parameters::Delay(gw::DelayTimingInfo {
                         delay: Some(pbjson_types::Duration {
@@ -657,17 +677,7 @@ fn build_class_b_downlink(
         tx_info: Some(gw::DownlinkTxInfo {
             frequency: freq,
             power: 0,
-            modulation: Some(gw::Modulation {
-                parameters: Some(gw::modulation::Parameters::Lora(
-                    gw::LoraModulationInfo {
-                        bandwidth: bw_hz,
-                        spreading_factor: sf,
-                        code_rate: gw::CodeRate::Cr45.into(),
-                        polarization_inversion: true,
-                        ..Default::default()
-                    },
-                )),
-            }),
+            modulation: Some(downlink_lora(sf, bw_hz, msg.addcrc)),
             timing: Some(gps_timing(gpstime)),
             ..Default::default()
         }),
@@ -719,8 +729,7 @@ fn build_class_c_downlink(
                 items.push(build_downlink_item(
                     phy_payload,
                     rx1_freq,
-                    sf,
-                    bw_hz,
+                    downlink_lora(sf, bw_hz, msg.addcrc),
                     gw::Timing {
                         parameters: Some(gw::timing::Parameters::Delay(gw::DelayTimingInfo {
                             delay: Some(pbjson_types::Duration {
@@ -741,8 +750,7 @@ fn build_class_c_downlink(
                 items.push(build_downlink_item(
                     phy_payload,
                     rx2_freq,
-                    sf,
-                    bw_hz,
+                    downlink_lora(sf, bw_hz, msg.addcrc),
                     gw::Timing {
                         parameters: Some(gw::timing::Parameters::Delay(gw::DelayTimingInfo {
                             delay: Some(pbjson_types::Duration {
@@ -769,17 +777,7 @@ fn build_class_c_downlink(
                     tx_info: Some(gw::DownlinkTxInfo {
                         frequency: rx2_freq,
                         power: 0,
-                        modulation: Some(gw::Modulation {
-                            parameters: Some(gw::modulation::Parameters::Lora(
-                                gw::LoraModulationInfo {
-                                    bandwidth: bw_hz,
-                                    spreading_factor: sf,
-                                    code_rate: gw::CodeRate::Cr45.into(),
-                                    polarization_inversion: true,
-                                    ..Default::default()
-                                },
-                            )),
-                        }),
+                        modulation: Some(downlink_lora(sf, bw_hz, msg.addcrc)),
                         timing: Some(gw::Timing {
                             parameters: Some(gw::timing::Parameters::Immediately(
                                 gw::ImmediatelyTimingInfo {},
@@ -826,6 +824,8 @@ mod tests {
             freq_range: (863_000_000, 870_000_000),
             region: "EU868".to_string(),
             tx_power_dbm: 16,
+            nodc: false,
+            max_eirp_ddbm: None,
         }
     }
 
@@ -1050,7 +1050,7 @@ mod tests {
         let (conn, mut rx) = open_conn();
         conn.close();
         // No backend is installed in unit tests, so reaching it would give Failed.
-        let outcome = block_on(transmit(&planned, &conn));
+        let outcome = block_on(transmit(&planned, &conn, &eu868_rc()));
         assert!(matches!(outcome, TxOutcome::Skipped("LNS connection closed")), "{:?}", outcome);
         assert!(!conn.send("dntxed".into()), "a closed connection takes no message");
         assert!(rx.try_recv().is_err());
@@ -1067,12 +1067,12 @@ mod tests {
         let (conn, _rx) = open_conn();
 
         planned.session = Some(current.wrapping_add(1));
-        let outcome = block_on(transmit(&planned, &conn));
+        let outcome = block_on(transmit(&planned, &conn, &eu868_rc()));
         assert!(matches!(outcome, TxOutcome::Skipped("session changed")), "{:?}", outcome);
 
         // In the current session it goes on to the backend (absent here, so it fails).
         planned.session = Some(current);
-        let outcome = block_on(transmit(&planned, &conn));
+        let outcome = block_on(transmit(&planned, &conn, &eu868_rc()));
         assert!(matches!(outcome, TxOutcome::Failed(_)), "{:?}", outcome);
     }
 
@@ -1230,13 +1230,174 @@ mod tests {
             assert_eq!(ctx, expected_fallback, "expected 4-byte count_us fallback");
         }
     }
+
+    // -----------------------------------------------------------------------
+    // What the duty cycle reads of the builders
+    // -----------------------------------------------------------------------
+
+    fn no_crc(item: &gw::DownlinkFrameItem) -> bool {
+        match item.tx_info.as_ref().unwrap().modulation.as_ref().unwrap().parameters {
+            Some(gw::modulation::Parameters::Lora(ref l)) => l.no_crc,
+            ref other => panic!("not LoRa: {:?}", other),
+        }
+    }
+
+    fn schedule_entry(freq: u32, addcrc: bool) -> ScheduleEntry {
+        ScheduleEntry {
+            pdu: Some("DEAD".into()),
+            dr: Some(3),
+            freq: Some(freq),
+            priority: None,
+            gpstime: Some(1_400_000_000_000_000),
+            rctx: None,
+            addcrc,
+        }
+    }
+
+    #[test]
+    fn every_downlink_builder_sets_no_crc_unless_addcrc() {
+        let _g = crate::lns::CACHE_TEST_LOCK.lock().unwrap();
+        crate::lns::clear_context_cache();
+        let rc = eu868_rc();
+        let pdu = [0xDE, 0xAD];
+        for addcrc in [false, true] {
+            let mut a = make_class_a_msg((1 << 48) | 0x0001_0000);
+            a.addcrc = addcrc;
+            let mut b: DownlinkMessage = serde_json::from_str(
+                r#"{"msgtype":"dnmsg","dC":1,"diid":5,"pdu":"DEAD","DR":3,"Freq":869525000,"gpstime":1400000000000000}"#,
+            )
+            .unwrap();
+            b.addcrc = addcrc;
+            let mut c = make_class_c_msg_with_xtime((1 << 48) | 0x0001_0000);
+            c.addcrc = addcrc;
+            let mut immediate = make_class_c_msg_with_xtime(0);
+            immediate.xtime = None;
+            immediate.addcrc = addcrc;
+            let frames = [
+                ("Class A", build_class_a_downlink(&a, &rc, &pdu).unwrap().frame),
+                ("Class B", build_class_b_downlink(&b, &rc, &pdu).unwrap().frame),
+                ("Class C", build_class_c_downlink(&c, &rc, &pdu).unwrap().frame),
+                ("Class C immediate", build_class_c_downlink(&immediate, &rc, &pdu).unwrap().frame),
+                ("dnsched", build_scheduled_downlink(&schedule_entry(869_525_000, addcrc), &rc).unwrap().frame),
+            ];
+            for (what, frame) in &frames {
+                assert!(!frame.items.is_empty(), "{}", what);
+                for item in &frame.items {
+                    assert_eq!(no_crc(item), !addcrc, "{} with addcrc {}", what, addcrc);
+                }
+            }
+        }
+    }
+
+    /// When the RX1 item of `planned` can start by the duty cycle's reckoning, with stationd
+    /// at time 0 and the counter estimated exactly at `counter_now`: the latest start, and
+    /// how much earlier it can be.
+    fn rx1_range(planned: &PlannedDownlink, counter_now: Option<i64>) -> (i64, i64) {
+        let clocks = dutycycle::Clocks { now_us: 0, counter: counter_now.map(|c| (c, 0)), gps_now_us: None };
+        let tx = planned.frame.items[0].tx_info.as_ref().unwrap();
+        dutycycle::start_range(tx, 0, &clocks, &crate::dutycycle::Tracker::new())
+    }
+
+    /// The uplink's counter in these tests; stationd decides 300 ms after it.
+    const UPLINK: i64 = 0x0001_0000;
+
+    #[test]
+    fn delay_range_on_a_verbatim_xtime() {
+        let _g = crate::lns::CACHE_TEST_LOCK.lock().unwrap();
+        crate::lns::clear_context_cache();
+        // ChirpStack echoes the uplink's xtime, RxDelay 1: RX1 a second after the uplink.
+        let p = build_class_a_downlink(&make_class_a_msg((1 << 48) | UPLINK), &eu868_rc(), &[0xDE]).unwrap();
+        assert_eq!(rx1_range(&p, Some(UPLINK + 300_000)), (700_000, 700_000));
+    }
+
+    #[test]
+    fn delay_range_follows_an_advanced_xtime_without_cache() {
+        let _g = crate::lns::CACHE_TEST_LOCK.lock().unwrap();
+        crate::lns::clear_context_cache();
+        // TTN sends the uplink's xtime plus 4 s with RxDelay 1. Nothing cached: the
+        // context is that later counter, and RX1 comes 5 s after the uplink.
+        let p = build_class_a_downlink(&make_class_a_msg((1 << 48) | (UPLINK + 4_000_000)), &eu868_rc(), &[0xDE])
+            .unwrap();
+        assert_eq!(rx1_delay_secs(&p.frame), 1);
+        assert_eq!(rx1_range(&p, Some(UPLINK + 300_000)), (4_700_000, 4_700_000));
+    }
+
+    #[test]
+    fn delay_range_on_a_cache_hit_with_offset() {
+        let _g = crate::lns::CACHE_TEST_LOCK.lock().unwrap();
+        crate::lns::clear_context_cache();
+        crate::lns::CONTEXT_CACHING_ENABLED.store(true, Ordering::Relaxed);
+        // The same with the uplink's context cached: the context is the uplink's counter,
+        // and the 4 s move into the delay. The start is the same.
+        crate::lns::cache_context((1 << 48) | UPLINK, (UPLINK as u32).to_be_bytes().to_vec());
+        let p = build_class_a_downlink(&make_class_a_msg((1 << 48) | (UPLINK + 4_000_000)), &eu868_rc(), &[0xDE])
+            .unwrap();
+        crate::lns::CONTEXT_CACHING_ENABLED.store(false, Ordering::Relaxed);
+        assert_eq!(p.frame.items[0].tx_info.as_ref().unwrap().context, (UPLINK as u32).to_be_bytes().to_vec());
+        assert_eq!(rx1_delay_secs(&p.frame), 5);
+        assert_eq!(rx1_range(&p, Some(UPLINK + 300_000)), (4_700_000, 4_700_000));
+    }
+
+    #[test]
+    fn delay_range_without_counter_estimate_is_the_whole_reach() {
+        let _g = crate::lns::CACHE_TEST_LOCK.lock().unwrap();
+        crate::lns::clear_context_cache();
+        let p = build_class_a_downlink(&make_class_a_msg((1 << 48) | UPLINK), &eu868_rc(), &[0xDE]).unwrap();
+        let (start, slack) = rx1_range(&p, None);
+        assert_eq!(start, slack, "from now");
+        assert!(start >= 512_000_000, "as far as a backend takes a frame: {}", start);
+    }
+
+    #[test]
+    fn scheduled_entry_goes_through_admit() {
+        use gw::TxAckStatus::*;
+        let rc = eu868_rc();
+        let (conn, _rx) = open_conn();
+
+        // 869.65 MHz: no band allows it, so the backend never sees it.
+        let tracker = dutycycle::test_tracker();
+        let planned = build_scheduled_downlink(&schedule_entry(869_650_000, false), &rc).unwrap();
+        let outcome = block_on(transmit_with(&planned, &conn, &rc, tracker, |_| -> std::future::Ready<Result<gw::DownlinkTxAck>> {
+            panic!("no backend call for an entry no band allows")
+        }));
+        match outcome {
+            TxOutcome::Refused { ack } => {
+                assert_eq!(ack.items.iter().map(|i| i.status()).collect::<Vec<_>>(), vec![DutyCycleOverflow])
+            }
+            other => panic!("{:?}", other),
+        }
+        assert_eq!(dutycycle::pending_len(tracker), 0);
+
+        // 869.525 MHz: band P; sent, and its airtime counted.
+        let planned = build_scheduled_downlink(&schedule_entry(869_525_000, false), &rc).unwrap();
+        let outcome =
+            block_on(transmit_with(&planned, &conn, &rc, tracker, |_| std::future::ready(anyhow::Ok(ack_of(&[Ok])))));
+        assert!(matches!(outcome, TxOutcome::Sent { index: 0, .. }), "{:?}", outcome);
+        assert_eq!(dutycycle::pending_len(tracker), 1);
+    }
+}
+
+/// The modulation of every LoRa downlink: CR 4/5 and inverted polarity, as LoRaWAN
+/// specifies, and no payload CRC unless the LNS asks for one with `addcrc`, as Basic
+/// Station does. A CRC would add 2 bytes of airtime to every frame for nothing: LoRaWAN
+/// downlinks carry none. Every builder goes through here, so that none can drift.
+fn downlink_lora(sf: u32, bw_hz: u32, addcrc: bool) -> gw::Modulation {
+    gw::Modulation {
+        parameters: Some(gw::modulation::Parameters::Lora(gw::LoraModulationInfo {
+            bandwidth: bw_hz,
+            spreading_factor: sf,
+            code_rate: gw::CodeRate::Cr45.into(),
+            polarization_inversion: true,
+            no_crc: !addcrc,
+            ..Default::default()
+        })),
+    }
 }
 
 fn build_downlink_item(
     phy_payload: &[u8],
     frequency: u32,
-    sf: u32,
-    bw_hz: u32,
+    modulation: gw::Modulation,
     timing: gw::Timing,
     context: Vec<u8>,
     power: i32,
@@ -1246,17 +1407,7 @@ fn build_downlink_item(
         tx_info: Some(gw::DownlinkTxInfo {
             frequency,
             power,
-            modulation: Some(gw::Modulation {
-                parameters: Some(gw::modulation::Parameters::Lora(
-                    gw::LoraModulationInfo {
-                        bandwidth: bw_hz,
-                        spreading_factor: sf,
-                        code_rate: gw::CodeRate::Cr45.into(),
-                        polarization_inversion: true,
-                        ..Default::default()
-                    },
-                )),
-            }),
+            modulation: Some(modulation),
             timing: Some(timing),
             context,
             ..Default::default()
@@ -1278,6 +1429,8 @@ mod power_tests {
             freq_range: (863_000_000, 870_000_000),
             region: "EU868".to_string(),
             tx_power_dbm,
+            nodc: false,
+            max_eirp_ddbm: None,
         }
     }
 

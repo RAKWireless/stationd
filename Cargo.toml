@@ -3,7 +3,7 @@
   description = "LoRa Basics™ Station daemon for existing radio stacks"
   repository = "https://github.com/RAKWireless/stationd"
   homepage = "https://www.rakwireless.com/"
-  license = "MIT"
+  license = "MIT AND BSD-3-Clause"
   version = "0.4.0"
   authors = ["RAKwireless"]
   edition = "2024"
@@ -142,6 +142,15 @@
 [[test]]
   name = "router_config_rejection_udp"
   required-features = ["semtech_udp"]
+[[test]]
+  name = "duty_cycle_concentratord"
+  required-features = ["concentratord"]
+[[test]]
+  name = "duty_cycle_udp"
+  required-features = ["semtech_udp"]
+[[test]]
+  name = "duty_cycle_timing"
+  required-features = ["concentratord"]
 
   # Debian packaging.
   [package.metadata.deb]
@@ -161,6 +170,18 @@
       [
         "packaging/debian/stationd.toml",
         "usr/share/stationd/",
+        "644",
+      ],
+      # src/airtime.rs and src/dutycycle.rs carry code under notices that binary
+      # distributions must reproduce.
+      [
+        "LICENSE",
+        "usr/share/doc/stationd/",
+        "644",
+      ],
+      [
+        "THIRD-PARTY-NOTICES",
+        "usr/share/doc/stationd/",
         "644",
       ],
     ]

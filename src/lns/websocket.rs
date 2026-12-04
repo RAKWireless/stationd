@@ -259,6 +259,7 @@ async fn handle_text_message(
             // state is installed here, on success, and nowhere else.
             match router_config::accept(&rc, crate::backend::send_configuration_command).await {
                 Ok(state) => {
+                    super::dutycycle::note_nodc(state.nodc);
                     let mut config_state = ROUTER_CONFIG.write().unwrap();
                     *config_state = Some(state);
                 }

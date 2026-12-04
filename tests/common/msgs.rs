@@ -120,3 +120,68 @@ pub fn dnmsg_class_a(updf: &Value, diid: i64, rx_delay: Option<u8>) -> Value {
 pub fn diid_of(msg: &Value) -> Option<i64> {
     msg.get("diid").and_then(|v| v.as_i64())
 }
+
+/// `eu868_router_config` with the duty cycle on. The harness's plan sends `nodc: true`,
+/// so the duty-cycle binaries use this one.
+pub fn eu868_with_duty_cycle() -> Value {
+    let mut rc = eu868_router_config();
+    rc["nodc"] = json!(false);
+    rc
+}
+
+/// A Class A `dnmsg` answering `updf`, at DR0 in both windows, on `rx1` and `rx2`. Its
+/// 17-byte frame takes 1 155 146 µs at SF12 without a CRC, so a 0.1 % band (3.6 s in the
+/// hour) takes three and a 1 % band (36 s) takes 31.
+pub fn dnmsg_dr0(updf: &Value, diid: i64, rx1: u32, rx2: u32) -> Value {
+    let mut m = dnmsg_class_a(updf, diid, Some(1));
+    m["RX1DR"] = json!(0);
+    m["RX1Freq"] = json!(rx1);
+    m["RX2Freq"] = json!(rx2);
+    m
+}
+
+/// A Class C `dnmsg` with no uplink to answer: sent at once on RX2, at DR0.
+pub fn dnmsg_class_c_immediate(diid: i64, rx2: u32) -> Value {
+    json!({
+        "msgtype": "dnmsg",
+        "DevEui": "00-00-00-00-00-00-00-01",
+        "dC": 2,
+        "diid": diid,
+        "pdu": pdu_for(diid),
+        "RxDelay": 1,
+        "RX2DR": 0,
+        "RX2Freq": rx2,
+        "priority": 0,
+    })
+}
+
+/// A Class B `dnmsg` at DR0 on `freq`, at GPS time `gpstime` µs.
+pub fn dnmsg_class_b(diid: i64, freq: u32, gpstime: i64) -> Value {
+    json!({
+        "msgtype": "dnmsg",
+        "DevEui": "00-00-00-00-00-00-00-01",
+        "dC": 1,
+        "diid": diid,
+        "pdu": pdu_for(diid),
+        "DR": 0,
+        "Freq": freq,
+        "gpstime": gpstime,
+        "priority": 0,
+    })
+}
+
+/// A `dnsched` with one DR0 entry per `(diid, gpstime)`, all on `freq`.
+pub fn dnsched_dr0(freq: u32, entries: &[(i64, i64)]) -> Value {
+    let schedule: Vec<Value> = entries
+        .iter()
+        .map(|(diid, gpstime)| json!({ "pdu": pdu_for(*diid), "DR": 0, "Freq": freq, "gpstime": gpstime, "rctx": 0 }))
+        .collect();
+    json!({ "msgtype": "dnsched", "schedule": schedule })
+}
+
+/// GPS time now from the system clock, in µs, as the forwarder reads it without a GPS
+/// uplink and as the fake Concentratord stamps uplinks.
+pub fn gps_now_us() -> i64 {
+    let d = super::sim::time_since_gps_epoch(std::time::SystemTime::now());
+    d.seconds * 1_000_000 + d.nanos as i64 / 1000
+}

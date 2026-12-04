@@ -452,3 +452,19 @@ fn counter_now_extrapolates_from_last_uplink() {
     s.observe_uplink(100, t0);
     assert_eq!(s.now(at(t0, 50)), (tag, Some(150)));
 }
+
+#[test]
+fn counter_estimate_tolerance_grows_with_anchor_age() {
+    let t0 = Instant::now();
+    assert_eq!(TimeBase::default().estimate_at(t0), None, "no anchor, no estimate");
+    let base = anchored(5_000_000, t0);
+    assert_eq!(base.estimate_at(t0), Some((5_000_000, RESET_TOLERANCE_US)));
+    // An hour later: the counter has moved on with the clock, and the tolerance has grown
+    // by 100 ppm of that hour, 360 ms.
+    let hour = 3_600_000_000;
+    assert_eq!(
+        base.estimate_at(at(t0, hour)),
+        Some((5_000_000 + hour, RESET_TOLERANCE_US + 360_000))
+    );
+    assert_eq!(base.estimate_at(at(t0, 1_000)).map(|e| e.0), base.counter_at(at(t0, 1_000)));
+}

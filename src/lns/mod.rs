@@ -17,6 +17,7 @@ use crate::credentials::{self, Category, FailureStreak, LoadFailure, Source};
 use crate::tls;
 
 pub mod discovery;
+pub mod dutycycle;
 pub mod downlink;
 pub mod messages;
 pub mod router_config;
@@ -400,8 +401,11 @@ pub async fn send_uplink(frame: &gw::UplinkFrame) -> Result<()> {
     // Whether the backend has GPS is noted for every uplink, connected or not, so that the
     // next `version` message can say so.
     if let Some(rx_info) = &frame.rx_info {
-        if rx_info.time_since_gps_epoch.is_some() {
+        if let Some(gps) = &rx_info.time_since_gps_epoch {
             note_backend_gps("time");
+            // The backend's GPS time is a better clock than the host's for GPS-timed
+            // downlinks, which the duty cycle must place within 2 s.
+            dutycycle::note_uplink_gps(gps.seconds * 1_000_000 + gps.nanos as i64 / 1000);
         }
         if rx_info.location.as_ref().is_some_and(is_gps_location) {
             note_backend_gps("location");

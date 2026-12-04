@@ -4,11 +4,13 @@
 #[macro_use]
 extern crate anyhow;
 
+pub mod airtime;
 pub mod backend;
 pub mod cmd;
 pub mod config;
 pub mod credentials;
 pub mod cups;
+pub mod dutycycle;
 pub mod lns;
 pub mod logging;
 pub mod metadata;

@@ -224,14 +224,15 @@ fn dnsched_failure_is_logged() {
 fn dnsched_continues_after_failed_entry() {
     H.run(async |h| {
         let c = fake(h)?;
-        // Every entry is refused; the second is still sent after the first fails.
+        // Every entry is refused; the second is still sent after the first fails. Both
+        // frequencies are in EU868 bands, so the duty cycle lets them through.
         c.set_ack(AckPolicy::Fixed(vec![TxAckStatus::TooLate]));
         let (a, b) = (h.next_diid(), h.next_diid());
-        h.lns.send(&dnsched(&[(a, 869_100_000), (b, 869_300_000)])).await?;
+        h.lns.send(&dnsched(&[(a, 869_100_000), (b, 869_525_000)])).await?;
         tokio::task::block_in_place(|| wait_frames(c, b, 1))?;
         ensure!(frames_for(c, a).len() == 1, "the first entry was sent {} times", frames_for(c, a).len());
         let first = h.logs.wait_for("dnsched entry not sent, Freq: 869100000", WAIT).await?;
-        let second = h.logs.wait_for("dnsched entry not sent, Freq: 869300000", WAIT).await?;
+        let second = h.logs.wait_for("dnsched entry not sent, Freq: 869525000", WAIT).await?;
         ensure!(first.contains("TOO_LATE") && second.contains("TOO_LATE"));
         Ok(())
     });
@@ -242,7 +243,7 @@ fn dnsched_skips_malformed_entry() {
     H.run(async |h| {
         let c = fake(h)?;
         let good = h.next_diid();
-        let mut msg = dnsched(&[(0, 869_100_000), (good, 869_300_000)]);
+        let mut msg = dnsched(&[(0, 869_100_000), (good, 869_525_000)]);
         msg["schedule"][0]["pdu"] = json!("not hex");
         h.lns.send(&msg).await?;
         tokio::task::block_in_place(|| wait_frames(c, good, 1))?;

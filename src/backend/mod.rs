@@ -37,6 +37,21 @@ impl std::fmt::Display for ReplyTimeout {
 
 impl std::error::Error for ReplyTimeout {}
 
+/// The backend failed before handing a downlink to the radio, so it was certainly not
+/// sent. Every other failed send leaves open whether it was queued.
+#[derive(Debug)]
+pub struct NotSent {
+    pub reason: String,
+}
+
+impl std::fmt::Display for NotSent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}; nothing was sent", self.reason)
+    }
+}
+
+impl std::error::Error for NotSent {}
+
 #[async_trait]
 pub trait Backend {
     async fn get_gateway_id(&self) -> Result<String>;

@@ -7,3 +7,5 @@
 !dist/stationd-*/stationd
 !packaging/docker/stationd.toml
 !packaging/docker/docker-entrypoint.sh
+!LICENSE
+!THIRD-PARTY-NOTICES

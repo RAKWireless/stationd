@@ -16,6 +16,8 @@ All notable changes to this project are documented here.
 - Downlinks are handled concurrently, so a backend slow to answer no longer holds up the LNS messages behind them.
 - A `router_config` is validated before it is used; an unparseable or invalid plan, or one the backend does not accept, closes the LNS connection, which reconnects.
 - A missing LoRa standard bandwidth or spreading factor, or a missing FSK bandwidth, in `router_config` goes to the backend as 0, the radio's default, as in Basic Station.
+- Downlinks carry no payload CRC unless the LNS sets `addcrc` in the `dnmsg` or `dnsched` entry, as in Basic Station.
+- A `router_config` `max_eirp` the LNS sends counts for the duty cycle's band choice whatever its value, 0 included; the mesh TX power still drops only for a value above 0.
 
 ### Added
 - CUPS-provided credentials and URIs are applied, committed atomically in `credentials_dir` with the previous generation kept as a backup.
@@ -26,6 +28,8 @@ All notable changes to this project are documented here.
 - CUPS firmware updates are logged at warn level with their size, and still ignored.
 - `gps` in the `version` message's `features` once the backend reports GPS time or a GPS location.
 - `fake_concentratord` can send a location in its gateway stats (`[stats] location`).
+- The EU868 duty cycle, kept by stationd for both backends with Basic Station's band table, rule and airtime: a window without room in its band is dropped, RX1 falling back to RX2, and `nodc` lifts the limit.
+- `THIRD-PARTY-NOTICES`, installed with `LICENSE` in `/usr/share/doc/stationd/` by the `.deb`, the `.ipk` and the Docker image.
 
 ### Removed
 - The unused GPS time offset learned from `timesync` responses.

@@ -19,6 +19,8 @@ This document is aimed at developers who want to understand, maintain, or extend
    - [src/config.rs](#srcconfigrs)
    - [src/logging.rs](#srcloggingrs)
    - [src/metadata.rs](#srcmetadatars)
+   - [src/airtime.rs](#srcairtimers)
+   - [src/dutycycle.rs](#srcdutycyclers)
    - [src/backend/mod.rs](#srcbackendmodrs)
    - [src/backend/concentratord.rs](#srcbackendconcentratordrs)
    - [src/backend/semtech\_udp/mod.rs](#srcbackendsemtech_udpmodrs)
@@ -29,6 +31,7 @@ This document is aimed at developers who want to understand, maintain, or extend
    - [src/lns/messages.rs](#srclnsmessagesrs)
    - [src/lns/uplink.rs](#srclnsuplinkrs)
    - [src/lns/downlink.rs](#srclnsdownlinkrs)
+   - [src/lns/dutycycle.rs](#srclnsdutycyclers)
    - [src/lns/router\_config.rs](#srclnsrouter_configrs)
    - [src/lns/session.rs](#srclnssessionrs)
    - [src/cups/mod.rs](#srccupsmodrs)
@@ -209,6 +212,20 @@ Command output is parsed line-by-line using the configured `split_delimiter` (de
 
 The `METADATA`, `COMMANDS`, and `SPLIT_DELIMITER` globals are `LazyLock<RwLock<...>>` so they can be safely read from multiple async tasks.
 
+### src/airtime.rs
+
+`airtime_us(modulation, len, crc, preamble)`: the time on air of a LoRa or FSK frame in µs, an integer port of Basic Station's `_calcAirTime` that gives its values to the microsecond. It returns `None` where Basic Station can't send: a spreading factor outside 7–12, a bandwidth other than 125, 250 or 500 kHz, or more than 255 bytes. The file carries Semtech's BSD-3 notice, reproduced in `THIRD-PARTY-NOTICES`. `airtime_matches_the_c_station` compares every value of `tests/fixtures/dutycycle/airtime.tsv`, which the C code printed.
+
+### src/dutycycle.rs
+
+The EU868 duty cycle's core: plain data and arithmetic, no I/O, no clock, no globals. Its header names its sources: Concentratord's `regulation` module (MIT, the band table and its test cases) and Basic Station's `dutycycle.c` (the slot rule).
+
+- **`band(freq_hz, eirp_ddbm)`**: the first row of the band table whose range holds the frequency and whose maximum EIRP allows the power. The ≤ 9 dBm row of band Q (`Band::QLow`) has no budget.
+- **`Window`**: 61 one-minute slots of µs per tracked band, 1468 bytes. `record` splits a frame exactly across the minutes it spans; `can_tx` sums the slots of the minutes the hour touches, which is never below the exact airtime and reopens a band at most a minute late, and refuses a window that ends before the newest recorded minute.
+- **`Tracker`**: the `Window`, plus the frames the backend may still hold (`Pending`), each with its latest start and how much earlier it can start. `check_and_reserve(now, candidates, nodc)` judges every item of one downlink in one call: each must fit every hour that can end while it is on air, counting every pending frame wherever in its range it could be, and may not push a frame queued after it over budget. The kept items are reserved together, so a second downlink sees them; siblings don't count against each other. `commit` keeps the item the backend took, `release` drops them all, `keep` keeps them all. A committed frame moves into the slots at its latest start once it can have ended. `pending_load` gives the longest pending frames, for the range of a frame sent at once. `MAX_PENDING` bounds the list.
+
+Unit tests compare the slots with an exact frame list, and run `tests/fixtures/dutycycle/parity.tsv`, decided by Basic Station's own code (see `tests/fixtures/dutycycle/fork/README.md`).
+
 ### src/backend/mod.rs
 
 Defines the `Backend` trait and acts as the runtime dispatcher:
@@ -236,6 +253,8 @@ loop {
 ```
 
 The three public free functions (`get_gateway_id`, `send_downlink_frame`, `send_configuration_command`) delegate to the `OnceCell` value, providing a clean API for the rest of the codebase without exposing the `dyn Backend` type.
+
+Two error types say what a failed `send_downlink_frame` means. `ReplyTimeout`: no reply in time, so the frame may have been queued. `NotSent`: the backend failed before anything reached the radio (on Semtech UDP: no pull address yet, or a `PULL_RESP` that couldn't go out after every earlier item was refused). The duty cycle keeps a downlink's airtime on any failure except `NotSent`.
 
 ### src/backend/concentratord.rs
 
@@ -396,11 +415,23 @@ Converts BasicStation `dnmsg`/`dnsched` JSON to `gw::DownlinkFrame` protobuf and
 
 **Class A** generates two `DownlinkFrameItem` entries (RX1 and RX2). The `context` field is extracted from the low 32 bits of `xtime` and passed to the backend so the hardware can compute the precise transmit timestamp. `RxDelay` 0 or absent means 1 s (`rx_delay_secs`); absent is warned about.
 
-**One path to the backend**: each builder returns a `PlannedDownlink`: the frame, one `Window` (kind, DR, frequency) per item, and the session of the xtime it is timed from, if any. `transmit` is the only call to `backend::send_downlink_frame`. It first returns `Skipped` if the connection has closed, or if the session changed while the downlink waited; otherwise it sends once and classifies the result as `Sent { index }`, `Refused`, `Failed` or `Empty`.
+**One path to the backend**: each builder returns a `PlannedDownlink`: the frame, one `Window` (kind, DR, frequency) per item, and the session of the xtime it is timed from, if any. `transmit` is the only call to `backend::send_downlink_frame`. It first returns `Skipped` if the connection has closed, or if the session changed while the downlink waited. Then the duty cycle admits the downlink (`dutycycle::admit`): items without room are dropped, and with none left `transmit` returns `Refused` with every window `DUTY_CYCLE_OVERFLOW` and no backend call. Otherwise it sends the kept items once, classifies the result as `Sent { index }`, `Refused`, `Failed` or `Empty`, settles the reservation, and maps the result back to the caller's windows. `transmit_with` takes the tracker and the backend call, for unit tests.
+
+**Modulation**: every builder gets its LoRa modulation from `downlink_lora(sf, bw, addcrc)`: CR 4/5, inverted polarity, and no payload CRC unless the LNS set `addcrc`.
 
 **`dntxed`**: only on `Sent`, for `windows[index]`, with that window's `DR` and `Freq`, `seqno` = `diid`, and `dntxed_xtime`: the dnmsg's xtime when it is in the current session, otherwise the current tag with `session::now()`'s counter estimate (or 0). Every other outcome logs one warning naming the `diid`, the DevEUI and each window's status, plus a hint on `GPS_UNLOCKED`.
 
 **`handle_dnsched()`** sends each entry as a one-item downlink through the same `transmit`, in order. An entry that can't be built, or isn't accepted, is logged and the rest are still sent. Scheduled downlinks never get a `dntxed`.
+
+### src/lns/dutycycle.rs
+
+The duty cycle where downlinks meet the backend, over the core in `src/dutycycle.rs`. It holds the process-wide `Tracker` (`tracker()`, locked through a helper that tolerates poisoning), the GPS time of the latest uplink that carried one (`note_uplink_gps`, from `send_uplink`), and the last `nodc` (`note_nodc`, from the `router_config` arm of the WebSocket loop).
+
+- **`admit(tracker, planned, rc)`**: outside EU868 it keeps everything. Otherwise, in one lock, mesh-relayed items pass through unchecked, and every other item gets its band from `rc.planned_eirp_ddbm(freq)`, its airtime from its own modulation, and its start range (`start_range`): from the context counter and `session::counter_estimate()` for `Delay` timing, within 2 s of the GPS time for GPS timing, and from the backend's longest pending frames and its beacons for a frame sent at once. The tracker judges them all together. The result, `Admitted`, holds the kept items and windows in lockstep.
+- **`Admitted::settle(outcome)`**: `Sent` commits the item sent; `Refused`, `Empty`, `Skipped` and `Failed(NotSent)` release; any other `Failed` keeps every item. Dropped unsettled (a cancelled task), it keeps them. `to_caller` maps the index and the ack back to the caller's windows.
+- **Log lines**: a `debug!` per dropped item, a warning when no window is left, an error for the verdicts that should never happen (`Stale`, `Full`), and a `debug!` for each commit, release and keep.
+
+`admit_at(tracker, clocks, …)` takes the clocks as values, so unit tests run whole hours of traffic in microseconds. The on-air replay there drives it with a model of the backends.
 
 ### src/lns/router\_config.rs
 
@@ -429,6 +460,7 @@ The session tag and the counter base of the `xtime` values stationd reports, in 
 - **`TimeBase::observe(raw, now)`** extends the backend's 32-bit counter. Wraps are counted from the time that passed since the last in-order uplink (the anchor), so a gap longer than one wrap period still gives the right counter. A counter that moved by more than 2 s plus 100 ppm from the time that passed is a reset. The anchor only moves forward, so a duplicate or out-of-order uplink keeps its own counter.
 - **New sessions**: `start_new_session()` on each LNS connection. `base_changed()` on a reset (a counter jump, the Concentratord event socket reconnecting, or the 2^47 limit): inside `EXPECTED_RESTART_WINDOW` after stationd applied a channel plan (`expect_backend_restart()`, called by the Concentratord backend before `SetGatewayConfiguration`), the session switches in place; otherwise it is suspended, uplinks are dropped, and `lns::request_reconnect()` reopens the connection. A socket reconnect within 5 s of a counter jump is the same restart, seen twice.
 - **`now()`** returns the tag and an estimate of the counter now, from one lock, for messages that need an `xtime` of the current session without an uplink to echo. The estimate is a label, never a schedule.
+- **`counter_estimate(at)`** returns that estimate with how far it may be off (2 s plus 100 ppm of the time since the anchor). The duty cycle bounds a `Delay` frame's start with it.
 
 The Concentratord backend watches its event socket with a ZMQ socket monitor (`inproc://stationd-event-monitor`, a PAIR socket): a disconnect followed by a connect is a restart, even with no uplink to show it.
 
@@ -659,6 +691,9 @@ Current test coverage by file:
 | `tls.rs` | PEM and DER certificates and keys, trailing bytes, malformed PEM, the trust-anchor rule, errors without key material |
 | `credentials/` | Blob splitting and CRCs; the store's commit under injected failures, crash recovery, legacy import, file modes; the set in effect; failure classification and the warning |
 | `tests/cups_update.rs` | In-process CUPS cycles against `FakeCups`: rotation by client certificate fingerprint, URI redirect, CRC convergence, token sets, real-error classification, no credential material in the logs |
+| `airtime.rs`, `dutycycle.rs` | Airtime against the C station's table; bands, slots, pending frames and reservations; the parity case list |
+| `lns/dutycycle.rs` | Admission, start ranges, settling, the pending list's bound, and the on-air replay against a model of the backends |
+| `tests/duty_cycle_*.rs` | The duty cycle through the harness on both backends, with the binaries' own plan (`Setup::router_config(msgs::eu868_with_duty_cycle)`, since the harness's plan sends `nodc: true`) and, for GPS-timed frames, a fake Concentratord that stamps uplinks with GPS time (`Setup::gps_time(true)`) |
 
 **Integration testing** uses `examples/fake_concentratord.rs` as a hardware mock. Point a running `stationd` instance at it to test the full uplink/downlink flow without physical hardware.
 

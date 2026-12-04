@@ -1,6 +1,23 @@
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
+/// `addcrc` as LoRa Basics Station reads it: a number, where anything but 0 asks for a
+/// payload CRC. `true` and `false` are taken too, and absent or null is false.
+fn bool_or_number<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match Option::<Value>::deserialize(deserializer)? {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(b),
+        Some(Value::Number(n)) => Ok(n.as_f64().is_some_and(|v| v != 0.0)),
+        Some(other) => Err(serde::de::Error::custom(format!(
+            "addcrc must be a boolean or a number, not {}",
+            other
+        ))),
+    }
+}
+
 /// Deserialize a Vec field that may be null in JSON as an empty Vec.
 fn null_as_empty_vec<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
 where
@@ -38,9 +55,11 @@ pub struct RouterConfig {
     #[serde(default)]
     pub region: String,
 
-    /// Maximum EIRP in dBm.
+    /// Maximum EIRP in dBm. Absent or null is `None`: an explicit value, 0 included,
+    /// lowers the EIRP the C station plans for the band choice, so whether it was given
+    /// matters.
     #[serde(default)]
-    pub max_eirp: f64,
+    pub max_eirp: Option<f64>,
 
     /// Hardware spec string (e.g., "sx1301/1").
     #[serde(default)]
@@ -218,6 +237,11 @@ pub struct DownlinkMessage {
     /// GPS time in microseconds.
     pub gpstime: Option<i64>,
 
+    /// Send the frame with a payload CRC. LoRaWAN downlinks carry none, so the default
+    /// is false.
+    #[serde(default, deserialize_with = "bool_or_number")]
+    pub addcrc: bool,
+
     /// MuxTime for round-trip monitoring.
     #[serde(rename = "MuxTime")]
     pub mux_time: Option<f64>,
@@ -246,6 +270,10 @@ pub struct ScheduleEntry {
     pub priority: Option<u8>,
     pub gpstime: Option<i64>,
     pub rctx: Option<i64>,
+
+    /// Send the frame with a payload CRC, as for a `dnmsg`.
+    #[serde(default, deserialize_with = "bool_or_number")]
+    pub addcrc: bool,
 }
 
 /// Timesync message from LNS.
@@ -379,4 +407,39 @@ pub struct GenericMessage {
 
     #[serde(flatten)]
     pub extra: std::collections::HashMap<String, Value>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addcrc_accepts_bool_and_number() {
+        let dnmsg = |addcrc: &str| -> Result<DownlinkMessage, serde_json::Error> {
+            serde_json::from_str(&format!(r#"{{"msgtype":"dnmsg"{}}}"#, addcrc))
+        };
+        assert!(!dnmsg("").unwrap().addcrc, "absent: no CRC");
+        assert!(!dnmsg(r#","addcrc":null"#).unwrap().addcrc);
+        assert!(dnmsg(r#","addcrc":true"#).unwrap().addcrc);
+        assert!(!dnmsg(r#","addcrc":false"#).unwrap().addcrc);
+        assert!(dnmsg(r#","addcrc":1"#).unwrap().addcrc);
+        assert!(!dnmsg(r#","addcrc":0"#).unwrap().addcrc);
+        assert!(dnmsg(r#","addcrc":"yes""#).is_err());
+
+        let entry: ScheduleEntry = serde_json::from_str(r#"{"pdu":"00","addcrc":1}"#).unwrap();
+        assert!(entry.addcrc);
+        let entry: ScheduleEntry = serde_json::from_str(r#"{"pdu":"00"}"#).unwrap();
+        assert!(!entry.addcrc);
+    }
+
+    #[test]
+    fn max_eirp_keeps_whether_it_was_given() {
+        let rc = |extra: &str| -> RouterConfig {
+            serde_json::from_str(&format!(r#"{{"msgtype":"router_config"{}}}"#, extra)).unwrap()
+        };
+        assert_eq!(rc("").max_eirp, None);
+        assert_eq!(rc(r#","max_eirp":null"#).max_eirp, None);
+        assert_eq!(rc(r#","max_eirp":0"#).max_eirp, Some(0.0));
+        assert_eq!(rc(r#","max_eirp":14.5"#).max_eirp, Some(14.5));
+    }
 }

@@ -29,6 +29,8 @@ RUN mkdir -p /etc/stationd /var/lib/stationd/credentials
 COPY dist/stationd-${TARGETARCH}${TARGETVARIANT}/stationd /usr/bin/stationd
 COPY packaging/docker/stationd.toml /etc/stationd/stationd.toml
 COPY packaging/docker/docker-entrypoint.sh /usr/bin/docker-entrypoint.sh
+# The binary carries code under notices that binary distributions must reproduce.
+COPY LICENSE THIRD-PARTY-NOTICES /usr/share/doc/stationd/
 
 RUN chmod +x /usr/bin/stationd /usr/bin/docker-entrypoint.sh
 

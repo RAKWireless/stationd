@@ -25,6 +25,11 @@ cp files/stationd.toml "${PACKAGE_DIR}/etc/${PACKAGE_NAME}/"
 # so it only migrates old settings into a config nobody has edited yet.
 cp files/stationd.toml "${PACKAGE_DIR}/usr/share/${PACKAGE_NAME}/"
 
+# Licence and the notices of the code the binary carries from other projects, which
+# binary distributions must reproduce.
+mkdir -p "${PACKAGE_DIR}/usr/share/doc/${PACKAGE_NAME}"
+cp ../../../../LICENSE ../../../../THIRD-PARTY-NOTICES "${PACKAGE_DIR}/usr/share/doc/${PACKAGE_NAME}/"
+
 # Init script
 cp files/stationd.init "${PACKAGE_DIR}/etc/init.d/stationd"
 chmod +x "${PACKAGE_DIR}/etc/init.d/stationd"

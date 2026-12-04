@@ -77,11 +77,13 @@ A single statically-linkable Rust binary (~3,000 lines) that implements BasicSta
 | `main.rs` | CLI parsing, config loading, signal handling, task orchestration. |
 | `config.rs` | TOML config structs with serde, environment variable substitution. |
 | `backend/` | `Backend` trait (`get_gateway_id`, `send_downlink_frame`, `send_configuration_command`) with Concentratord and Semtech UDP implementations. |
-| `lns/` | WebSocket lifecycle, router discovery, message routing, uplink/downlink conversion, channel plan management, time sync. |
+| `lns/` | WebSocket lifecycle, router discovery, message routing, uplink/downlink conversion, channel plan management, time sync; the duty cycle at the one backend call (`lns/dutycycle.rs`: start ranges, admission, settling). |
 | `cups/` | CUPS update loop and HTTPS client: reports the sets and URIs in use, validates and commits what the server sends. |
 | `credentials/` | The credential set and URI in effect for the LNS and for CUPS, the CUPS credential store (generation folders and a pointer file), CRCs, and the failure warning. |
 | `tls.rs` | PEM or DER parsing and the rustls client configuration shared by the LNS, router discovery and CUPS. |
 | `metadata.rs` | Static and command-sourced gateway metadata attached to uplinks. |
+| `airtime.rs` | LoRa and FSK airtime, an integer port of Basic Station's `_calcAirTime` under Semtech's BSD-3 notice. |
+| `dutycycle.rs` | The EU868 duty cycle's core, with no I/O: the band table, the one-minute slots per band, the frames pending in the backend's queue with their start ranges, and the reservations of downlinks in flight. |
 | `logging.rs` | stdout and syslog logger initialization. |
 | `cmd/configfile.rs` | Config template generator (`stationd configfile`). |
 
@@ -110,13 +112,14 @@ Global state uses `LazyLock<RwLock<T>>` for read-heavy data (router config, gate
 | LNS-02 | Send `version` message on connect with station, firmware, model, and protocol fields. | Done |
 | LNS-03 | Receive and apply `router_config` (channel plan, DR table, frequency ranges). The plan is validated first (see [router_config validation](#router_config-validation)). An unparseable or invalid plan is not sent to the backend, and neither it nor a plan the backend does not accept is used: the connection closes (code 1000) and stationd reconnects after `reconnect_interval`. | Done |
 | LNS-04 | Forward uplinks as `jreq` (Join Request), `updf` (data), or `propdf` (proprietary) based on MHDR. | Done |
-| LNS-05 | Handle `dnmsg` (unicast downlink) for Class A, B, and C with RX1/RX2 windows. | Done |
-| LNS-06 | Handle `dnsched` (scheduled/multicast downlink). | Done |
+| LNS-05 | Handle `dnmsg` (unicast downlink) for Class A, B, and C with RX1/RX2 windows. In EU868 each window is checked against the duty cycle first (LNS-12). Downlinks carry no payload CRC unless the `dnmsg` sets `addcrc` (`true`, `false`, 1 or 0), as on Basic Station. | Done |
+| LNS-06 | Handle `dnsched` (scheduled/multicast downlink). Entries are checked against the EU868 duty cycle (LNS-12); a refused entry is logged and the schedule goes on. An entry's `addcrc` works as in a `dnmsg`. | Done |
 | LNS-07 | Send `dntxed` only when the backend accepted a window: a Concentratord item acked `OK`, a UDP `TX_ACK` without error, or no `TX_ACK` within 1 s, which is assumed accepted. It reports that window's `DR` and `Freq`, and an `xtime` in the current session, never 0. It reflects enqueue, not air time. Downlinks are handled concurrently; one whose LNS connection has closed is not sent, and its result sends no `dntxed`. | Done |
 | LNS-08 | `timesync` request/response for GPS time offset tracking. stationd sends no `timesync` request and ignores a response apart from its `MuxTime`; no GPS offset is kept. Class B timing goes to the backend as GPS time. | Not implemented |
 | LNS-09 | Perform router discovery via `GET /router-info` with EUI-64 in ID6 format. | Done |
 | LNS-10 | Reconnect automatically on WebSocket disconnect with configurable interval. | Done |
 | LNS-11 | Attach gateway metadata (static and command-sourced) to uplink frames. | Done |
+| LNS-12 | Keep the EU868 duty cycle for both backends, with Basic Station's band table, rule and airtime (README, "EU868 duty cycle"). A window over its band's budget, or in no band, is dropped before the backend call; RX1 falls back to RX2, and a downlink with no window left reaches no backend, sends no `dntxed`, and is logged with `DUTY_CYCLE_OVERFLOW`. A direct-path frame's band comes from the EIRP Basic Station plans, lowered to any `max_eirp` the LNS sends, 0 included. `nodc` lifts the limit but not the band check, and airtime is still counted. Airtime counts from when the backend queues a frame, for every window while the outcome is unknown, and for none when the backend reports nothing was sent. The hour lives as long as the process. Mesh-relayed downlinks are not checked. | Done |
 
 #### router_config validation
 
@@ -267,16 +270,21 @@ A rejected plan is logged as one error line naming the board, the radio or chann
 
 ### 9.1 Unit Tests
 
-147 unit tests sit next to the code they cover:
+293 unit tests sit next to the code they cover:
 
-- **Semtech UDP** (`backend/semtech_udp/`, 14): LoRa and FSK uplink parsing, GPS timing, fine timestamps and downlink frame formatting; a `stat` with coordinates counting as GPS.
+- **Airtime** (`airtime.rs`, 3): reference values, the modulations Basic Station can't send, and every value of the C station's airtime table (`tests/fixtures/dutycycle/airtime.tsv`).
+- **Duty-cycle core** (`dutycycle.rs`, 38): the band table at every range and power edge, Concentratord's test cases, the slots against an exact frame list (fixed and random histories), pending and uncertain frames, reservations, `nodc`, the memory bounds, and the parity case list run against Basic Station's decisions (`tests/fixtures/dutycycle/parity.tsv`).
+- **Duty cycle at the backend call** (`lns/dutycycle.rs`, 29): admission (bands, planned EIRP, mesh pass-through, other regions, airtime from each item's modulation), the start range of each timing kind, settling for every outcome, a cancelled or poisoned path, the pending list under steady and flooding streams, and an on-air replay: randomised downlinks sent by a model of the backends, each real start inside its range and every sent frame passing Basic Station's rule at its real start.
+- **Semtech UDP** (`backend/semtech_udp/`, 28): LoRa and FSK uplink parsing, GPS timing, fine timestamps and downlink frame formatting; a `stat` with coordinates counting as GPS; `TX_ACK` handling (tokens, retries, duplicates, stale and foreign acks, the timeout); the "nothing sent" error.
+- **Concentratord** (`backend/concentratord.rs`, 2): an ack for another downlink is a failure.
 - **TLS** (`tls.rs`, 15): PEM and DER certificates and keys in every encoding, trailing bytes after a DER key, malformed PEM, the trust-anchor rule, errors that carry no key material.
 - **Credentials** (`credentials/`, 37): splitting CUPS blobs and their CRCs; the store's commit with a failure injected at every step, crash recovery, legacy import (including damaged stores), file modes; which set is in effect; the failure classification and warning.
 - **LNS state** (`lns/mod.rs`, 22): the context cache (hits, misses, expiry, the purge on a new session, the lookup across the counter wrap), `xtime` assembly including synthesized counters for mesh-relayed uplinks, the GPS rule for `features`, the reconnect waiter, the discovery base, and a refused connection not counting as a credential failure.
-- **Sessions** (`lns/session.rs`, 26): the counter extended across wraps and long gaps, out-of-order uplinks, reset detection at its tolerance and under 100 ppm drift, and how sessions change (in place, by reconnecting, the same restart seen twice).
-- **Downlinks** (`lns/downlink.rs`, 16): context restoration for Class A and C, mesh detection and TX power, the `xtime` offset probe, the session check and `RxDelay`.
-- **Uplinks** (`lns/uplink.rs`, 3): EUI formatting and `gpstime`. **WebSocket** (`lns/websocket.rs`, 1): a `timesync` response is ignored.
-- **Router configuration** (`lns/router_config.rs`, 5): region default EIRP and its clamping.
+- **Sessions** (`lns/session.rs`, 27): the counter extended across wraps and long gaps, out-of-order uplinks, reset detection at its tolerance and under 100 ppm drift, how sessions change (in place, by reconnecting, the same restart seen twice), and the counter estimate's tolerance.
+- **Downlinks** (`lns/downlink.rs`, 32): context restoration for Class A and C, mesh detection and TX power, the `xtime` offset probe, the session check and `RxDelay`, the windows and `dntxed`, `addcrc` in every builder, and the start range of a Class A downlink behind a verbatim or advanced `xtime`.
+- **Router configuration** (`lns/router_config.rs`, 45): the validation rules, translation, region default EIRP and its clamping, and the EIRP planned for the duty cycle's band choice.
+- **Messages** (`lns/messages.rs`, 2): `addcrc` as a boolean or a number, and whether `max_eirp` was given.
+- **Uplinks** (`lns/uplink.rs`, 3): EUI formatting and `gpstime`. **WebSocket** (`lns/websocket.rs`, 2): a `timesync` response is ignored, and a plan that can't be used closes the connection.
 - **Router discovery** (`lns/discovery.rs`, 2): EUI-64 to ID6 conversion.
 - **CUPS client** (`cups/client.rs`, 4): parsing of the binary `update-info` response, the URIs reported, the client built from DER and token sets.
 - **Firmware string** (`lib.rs`, 1) and the **config template** (`cmd/configfile.rs`, 1).
@@ -301,6 +309,7 @@ The harness (`tests/common/forwarder.rs`) runs stationd's real backends and LNS 
 - `tests/lns_der_credentials.rs`: the LNS over mutual TLS with every credential file in DER, and the certificate the fake LNS saw.
 - `tests/xtime_session*.rs`, `tests/xtime_wrap.rs`: sessions against a Concentratord that restarts to apply each configuration (the in-place switch, unexpected restarts with and without uplinks, the channel plan applied again, `dnmsg` of an earlier session dropped), a UDP forwarder restart, and `xtime` across the counter wrap.
 - `tests/gps_feature*.rs`: `gps` in `features` after a Concentratord stats location or a UDP `stat` location.
+- `tests/duty_cycle_concentratord.rs`, `tests/duty_cycle_udp.rs`, `tests/duty_cycle_timing.rs`: the EU868 duty cycle with `nodc` off (`Setup::router_config`), on each backend: RX1 falling back to RX2, no window left, an out-of-band window, refused and timed-out downlinks, `nodc` on and off, two downlinks in flight sharing a band's last room, Class C frames sent at once, `dnsched` and Class B frames at GPS times (from the host clock, and from an uplink stamped by the fake, `Setup::gps_time`), and `addcrc`. Each shows what was counted by what the next downlink may use.
 - `tests/cups_update.rs`: CUPS cycles run in-process (`cups::run_update`) against `FakeCups`: credential rotation checked by the client certificate each server saw, URI redirection, CRC convergence, token sets, failure classification on real errors, and a scan of the logs for credential material. The fakes record the SHA-256 of each client certificate presented.
 - `tests/fake_engines.rs` and `tests/fake_servers.rs`: the fakes themselves, including the CUPS response checked against stationd's own parser and TLS handshakes refused for a missing or foreign client certificate.
 - `tests/pki_fixtures.rs`: the committed test PKI in `tests/fixtures/pki/` (regenerated by its `gen.sh`; public test material only).
@@ -335,6 +344,7 @@ docker compose up -d
 - Binary to `/usr/bin/stationd`
 - Config to `/etc/stationd/stationd.toml`, plus a pristine copy in `/usr/share/stationd/`
 - Systemd service unit (enabled on install)
+- `LICENSE` and `THIRD-PARTY-NOTICES` to `/usr/share/doc/stationd/`
 
 It conflicts with, replaces and provides `rak-basicstation`, the package's name up to 0.3.x. On first install the `postinst` carries an old configuration and CUPS credentials over.
 
@@ -344,7 +354,7 @@ Two packages in `openwrt/` are built with the OpenWrt build system and produce `
 
 | Package | Installs |
 |---|---|
-| `stationd` | Binary (`/usr/bin/stationd`), init script (`/etc/init.d/stationd`), config helper (`/lib/functions/stationd.sh`), default UCI config (`/etc/config/stationd`, a conffile) and its pristine copy (`/usr/share/stationd/`), migration script (`/etc/uci-defaults/90_stationd_migrate`) |
+| `stationd` | Binary (`/usr/bin/stationd`), init script (`/etc/init.d/stationd`), config helper (`/lib/functions/stationd.sh`), default UCI config (`/etc/config/stationd`, a conffile) and its pristine copy (`/usr/share/stationd/`), migration script (`/etc/uci-defaults/90_stationd_migrate`), `LICENSE` and `THIRD-PARTY-NOTICES` (`/usr/share/doc/stationd/`) |
 | `luci-app-stationd` | LuCI view and menu entry under **RAK → Basics Station** |
 
 On each start or reload, `stationd.sh` generates `/var/etc/stationd/stationd.toml` from the UCI config and writes any certificate/key content to files in the same directory.
@@ -374,6 +384,8 @@ make package/luci-app-stationd/compile
 | Class B beaconing | Beacon downlinks are forwarded via `dnsched` but no local beacon scheduling is performed. |
 | Backend hot-swap | Changing `backend.enabled` requires a restart. |
 | Channel plan applied | Concentratord acknowledges `SetGatewayConfiguration` before it restarts with the plan, and stationd uses the plan from that acknowledgement on. The validation keeps out every plan known to make that restart fail, for Concentratord v4.6.0 and the SX1302 HAL it links. A failure it doesn't foresee is not detected: Concentratord comes back with its own on-disk plan, and stationd keeps forwarding under the LNS's. |
+| Duty-cycle timing | stationd doesn't learn when a frame goes on air, so it judges each frame over the range of times it could start: within 2 s plus 100 ppm of the time since the last uplink for a frame timed from an uplink (the next 512 s before the session's first uplink), within 2 s of a GPS time read from the latest uplink with GPS time in the last 10 minutes or else from the host clock, and, for a frame sent at once, up to the frames and beacons the backend may hold ahead of it. These hold when the backend's queue holds only stationd's frames and its own beacons (not on a Gateway Mesh border gateway, where `ENFORCE_DC` is recommended), when the host clock is within 2 s of GPS time without a recent GPS uplink, and when a downlink reaches the backend within 420 ms. Wider ranges only make it stricter. |
+| Queued frames | A frame counts against its band from when the backend queues it, and RX1 and RX2 both count until the backend answers. stationd may therefore move a later frame to RX2, or refuse it, where Basic Station, which counts a frame once it is on air, would send it. A downlink whose outcome is unknown counts every window until it leaves the hour. Mesh-relayed downlinks are not counted. |
 | Invalid channel plan | An LNS that keeps sending a plan stationd rejects keeps the gateway reconnecting every `reconnect_interval`, with one error line per attempt. This also happens on the Semtech UDP backend, which does not apply the plan but uses its data rates and frequency range. |
 
 ## 12. Future Considerations

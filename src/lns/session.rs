@@ -128,13 +128,23 @@ impl TimeBase {
     }
 
     /// An estimate of the extended counter at `now`: the anchor's counter plus the time
-    /// since it. It runs ahead of the true counter by the anchor uplink's forwarding
-    /// latency, and drifts with the clock rate difference, so it can label a message but
-    /// must never schedule a transmission. `None` with no anchor, or at the limit.
+    /// since it. It trails the true counter by the anchor uplink's forwarding latency, the
+    /// anchor being taken when stationd handles an uplink stamped earlier, and drifts with
+    /// the clock rate difference, so it can label a message but must never schedule a
+    /// transmission. `None` with no anchor, or at the limit.
     pub(crate) fn counter_at(&self, now: Instant) -> Option<i64> {
         let anchor = self.anchor?;
         let counter = anchor.counter + micros(now.saturating_duration_since(anchor.at));
         (counter < COUNTER_LIMIT).then_some(counter)
+    }
+
+    /// `counter_at`, with how far it may be off: the forwarding jitter plus the clock rate
+    /// difference since the anchor, the same tolerance a counter reset is judged by.
+    pub(crate) fn estimate_at(&self, now: Instant) -> Option<(i64, i64)> {
+        let anchor = self.anchor?;
+        let elapsed = micros(now.saturating_duration_since(anchor.at));
+        let counter = anchor.counter + elapsed;
+        (counter < COUNTER_LIMIT).then_some((counter, tolerance_us(elapsed)))
     }
 
     pub(crate) fn clear(&mut self) {
@@ -328,6 +338,10 @@ impl SessionState {
     pub(crate) fn now(&self, now: Instant) -> (u8, Option<i64>) {
         (self.tag, self.time_base.counter_at(now))
     }
+
+    pub(crate) fn counter_estimate(&self, now: Instant) -> Option<(i64, i64)> {
+        self.time_base.estimate_at(now)
+    }
 }
 
 static STATE: LazyLock<Mutex<SessionState>> = LazyLock::new(|| Mutex::new(SessionState::default()));
@@ -427,6 +441,14 @@ pub fn now() -> (u8, Option<i64>) {
 /// An estimate of the counter now; see `now()`.
 pub fn counter_now() -> Option<i64> {
     now().1
+}
+
+/// An estimate of the backend's counter at `at`, and how far it may be off: it trails the
+/// true counter by the latest uplink's way to stationd, and drifts with the clocks. The
+/// duty cycle bounds with it when a frame timed from a counter can start; like `now()`, it
+/// must never schedule one. `None` before the session's first uplink.
+pub(crate) fn counter_estimate(at: Instant) -> Option<(i64, i64)> {
+    state().counter_estimate(at)
 }
 
 #[cfg(test)]

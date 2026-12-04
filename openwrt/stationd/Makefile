@@ -9,8 +9,8 @@ PKG_SOURCE_URL:=https://codeload.github.com/RAKWireless/stationd/tar.gz/v$(PKG_V
 PKG_HASH:=789c895a47fb8f47184108e6a9b44c8deb70b137396b0435056a08b06cd2f3c2
 
 PKG_MAINTAINER:=Xose Pérez <xose.perez@rakwireless.com>
-PKG_LICENSE:=MIT
-PKG_LICENSE_FILES:=LICENSE
+PKG_LICENSE:=MIT BSD-3-Clause
+PKG_LICENSE_FILES:=LICENSE THIRD-PARTY-NOTICES
 
 PKG_BUILD_DEPENDS:=rust/host protobuf/host
 
@@ -61,6 +61,10 @@ define Package/stationd/install
 
 	$(INSTALL_DIR) $(1)/etc/uci-defaults
 	$(INSTALL_BIN) ./files/stationd.uci-defaults $(1)/etc/uci-defaults/90_stationd_migrate
+
+	# The binary carries code under notices that binary distributions must reproduce.
+	$(INSTALL_DIR) $(1)/usr/share/doc/stationd
+	$(INSTALL_DATA) $(PKG_BUILD_DIR)/LICENSE $(PKG_BUILD_DIR)/THIRD-PARTY-NOTICES $(1)/usr/share/doc/stationd/
 endef
 
 define Build/Prepare

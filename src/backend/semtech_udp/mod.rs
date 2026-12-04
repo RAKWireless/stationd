@@ -10,7 +10,7 @@ use log::{debug, info, warn};
 use tokio::net::UdpSocket;
 use tokio::sync::{oneshot, Mutex, RwLock};
 
-use super::Backend as BackendTrait;
+use super::{Backend as BackendTrait, NotSent};
 use crate::config::Configuration;
 
 mod structs;
@@ -222,12 +222,15 @@ impl BackendTrait for Backend {
             };
             pl.items.len()
         ];
-        let to = state.get_pull_addr().await?;
+        // Up to the first `PULL_RESP` that goes out, and after any item the forwarder
+        // refused, nothing is on its way to the radio: a failure there is `NotSent`.
+        let not_sent = |e: anyhow::Error| anyhow::Error::new(NotSent { reason: format!("{:#}", e) });
+        let to = state.get_pull_addr().await.map_err(not_sent)?;
 
         for index in 0..pl.items.len() {
-            let (token, rx) = state.begin(downlink_id, index)?;
+            let (token, rx) = state.begin(downlink_id, index).map_err(not_sent)?;
             let _guard = PendingGuard { state, token };
-            send_pull_resp(state, &pl, index, token, to).await?;
+            send_pull_resp(state, &pl, index, token, to).await.map_err(not_sent)?;
 
             match tokio::time::timeout(state.tx_ack_timeout, rx).await {
                 Ok(Ok(outcome)) => {
@@ -678,6 +681,23 @@ mod tests {
         b.state.set_pull_addr(&"255.255.255.255:1700".parse().unwrap()).await;
         assert!(b.send_downlink_frame(frame(9, 1)).await.is_err());
         assert_eq!(pending_len(&b), 0);
+    }
+
+    /// Before the forwarder's first `PULL_DATA` there is nowhere to send to: the duty
+    /// cycle may release the downlink's airtime.
+    #[tokio::test]
+    async fn no_pull_address_is_not_sent() {
+        let b = backend(SHORT).await;
+        let err = b.send_downlink_frame(frame(11, 1)).await.unwrap_err();
+        assert!(err.downcast_ref::<NotSent>().is_some(), "{:#}", err);
+    }
+
+    #[tokio::test]
+    async fn failed_first_pull_resp_is_not_sent() {
+        let b = backend(SHORT).await;
+        b.state.set_pull_addr(&"255.255.255.255:1700".parse().unwrap()).await;
+        let err = b.send_downlink_frame(frame(12, 1)).await.unwrap_err();
+        assert!(err.downcast_ref::<NotSent>().is_some(), "{:#}", err);
     }
 
     #[tokio::test]
