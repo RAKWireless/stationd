@@ -447,7 +447,7 @@ fn build_scheduled_downlink(entry: &ScheduleEntry, rc: &RouterConfigState) -> Re
         phy_payload: pdu,
         tx_info: Some(gw::DownlinkTxInfo {
             frequency: freq,
-            power: 0,
+            power: rc.tx_power_dbm(freq),
             modulation: Some(downlink_lora(sf, bw_hz, entry.addcrc)),
             timing: Some(gps_timing(gpstime)),
             ..Default::default()
@@ -482,27 +482,17 @@ fn gps_timing(gpstime: i64) -> gw::Timing {
     }
 }
 
-/// ChirpStack Gateway Mesh tags relayed uplinks with `[1,2,3] + relay_id(4) + uplink_id(2)`.
-/// It relays a downlink only when the context has exactly that shape; anything else is
-/// transmitted locally without a TX power lookup.
-const MESH_CTX_PREFIX: [u8; 3] = [1, 2, 3];
-const MESH_CTX_LEN: usize = MESH_CTX_PREFIX.len() + 6;
-
-fn is_mesh_context(context: &[u8]) -> bool {
-    context.len() == MESH_CTX_LEN && context[..MESH_CTX_PREFIX.len()] == MESH_CTX_PREFIX
-}
-
-/// TX power (dBm) for a downlink item.
+/// TX power (dBm) for a downlink item on `freq_hz`.
 ///
-/// Only mesh-relayed downlinks need a real value: the relay resolves the requested power
-/// against its configured table and rejects anything below the floor, which is why the
-/// legacy hardcoded `0` failed with "No TX Power equal or lower than: 0". The direct
-/// concentratord path works with `0` today and is deliberately left untouched.
-fn downlink_power(rc: &RouterConfigState, context: &[u8]) -> i32 {
-    if is_mesh_context(context) {
-        rc.tx_power_dbm
+/// Every item carries the EIRP Basic Station plans for its frequency, so the radio doesn't
+/// fall back to the lowest entry of its gain table. A downlink whose context shows that
+/// ChirpStack Gateway Mesh relays it is raised to the lowest power the border gateway's
+/// table accepts, since it refuses anything below.
+fn downlink_power(rc: &RouterConfigState, freq_hz: u32, context: &[u8]) -> i32 {
+    if super::is_mesh_context(context) {
+        rc.mesh_tx_power_dbm(freq_hz)
     } else {
-        0
+        rc.tx_power_dbm(freq_hz)
     }
 }
 
@@ -599,7 +589,6 @@ fn build_class_a_downlink(
 
     let resolved = resolve_context(xtime, count_us, rx_delay, "A");
     let context = resolved.context;
-    let power = downlink_power(rc, &context);
     // True RX1 delay = whatever the LNS folded into xtime + the RxDelay it sent.
     let rx1_delay = rx_delay as i64 + resolved.offset_secs;
 
@@ -623,7 +612,7 @@ fn build_class_a_downlink(
                     })),
                 },
                 context.clone(),
-                power,
+                downlink_power(rc, rx1_freq, &context),
             ));
         }
 
@@ -644,7 +633,7 @@ fn build_class_a_downlink(
                     })),
                 },
                 context.clone(),
-                power,
+                downlink_power(rc, rx2_freq, &context),
             ));
         }
 
@@ -676,7 +665,7 @@ fn build_class_b_downlink(
         phy_payload: phy_payload.to_vec(),
         tx_info: Some(gw::DownlinkTxInfo {
             frequency: freq,
-            power: 0,
+            power: rc.tx_power_dbm(freq),
             modulation: Some(downlink_lora(sf, bw_hz, msg.addcrc)),
             timing: Some(gps_timing(gpstime)),
             ..Default::default()
@@ -719,7 +708,6 @@ fn build_class_c_downlink(
 
         let resolved = resolve_context(xtime, count_us, rx_delay, "C");
         let context = resolved.context;
-        let power = downlink_power(rc, &context);
         let rx1_delay = rx_delay as i64 + resolved.offset_secs;
 
         // RX1 window.
@@ -739,7 +727,7 @@ fn build_class_c_downlink(
                         })),
                     },
                     context.clone(),
-                    power,
+                    downlink_power(rc, rx1_freq, &context),
                 ));
             }
 
@@ -760,7 +748,7 @@ fn build_class_c_downlink(
                         })),
                     },
                     context.clone(),
-                    power,
+                    downlink_power(rc, rx2_freq, &context),
                 ));
             }
     } else {
@@ -776,7 +764,7 @@ fn build_class_c_downlink(
                     phy_payload: phy_payload.to_vec(),
                     tx_info: Some(gw::DownlinkTxInfo {
                         frequency: rx2_freq,
-                        power: 0,
+                        power: rc.tx_power_dbm(rx2_freq),
                         modulation: Some(downlink_lora(sf, bw_hz, msg.addcrc)),
                         timing: Some(gw::Timing {
                             parameters: Some(gw::timing::Parameters::Immediately(
@@ -823,7 +811,6 @@ mod tests {
             join_eui_ranges: vec![],
             freq_range: (863_000_000, 870_000_000),
             region: "EU868".to_string(),
-            tx_power_dbm: 16,
             nodc: false,
             max_eirp_ddbm: None,
         }
@@ -1420,51 +1407,157 @@ fn build_downlink_item(
 mod power_tests {
     use super::*;
     use crate::lns::router_config::RouterConfigState;
+    use crate::lns::{cache_context, clear_context_cache, CACHE_TEST_LOCK, CONTEXT_CACHING_ENABLED};
+    use std::sync::atomic::Ordering;
 
-    fn rc_with_power(tx_power_dbm: i32) -> RouterConfigState {
-        RouterConfigState {
-            drs: vec![],
-            net_ids: vec![],
-            join_eui_ranges: vec![],
-            freq_range: (863_000_000, 870_000_000),
-            region: "EU868".to_string(),
-            tx_power_dbm,
-            nodc: false,
-            max_eirp_ddbm: None,
+    /// A band L frequency and EU868's RX2 frequency, in band P.
+    const L: u32 = 867_100_000;
+    const P: u32 = 869_525_000;
+    const XTIME: i64 = (1 << 48) | 0x0001_0000;
+
+    fn rc(region: &str, max_eirp: Option<f64>) -> RouterConfigState {
+        let mut v = serde_json::json!({
+            "msgtype": "router_config",
+            "region": region,
+            "DRs": [[12, 125, 0], [11, 125, 0], [10, 125, 0], [9, 125, 0], [8, 125, 0], [7, 125, 0]],
+        });
+        if let Some(m) = max_eirp {
+            v["max_eirp"] = serde_json::json!(m);
         }
+        RouterConfigState::from_router_config(&serde_json::from_value(v).unwrap())
     }
 
-    /// A mesh-relayed context: [1,2,3] + relay_id(4) + uplink_id(2).
+    fn dnmsg(class: u8, xtime: Option<i64>, rx1: u32, rx2: u32) -> DownlinkMessage {
+        let mut v = serde_json::json!({
+            "msgtype": "dnmsg", "DevEui": "0101010101010101", "dC": class, "diid": 1,
+            "pdu": "DEAD", "RxDelay": 1, "RX1DR": 5, "RX1Freq": rx1, "RX2DR": 0, "RX2Freq": rx2,
+        });
+        if let Some(x) = xtime {
+            v["xtime"] = serde_json::json!(x);
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    /// A context as ChirpStack Gateway Mesh puts on a relayed uplink:
+    /// `[1,2,3] + relay_id(4) + uplink_id(2)`.
     fn mesh_ctx() -> Vec<u8> {
         vec![1, 2, 3, 0xf1, 0x0c, 0xab, 0x4e, 0x02, 0xee]
     }
 
-    #[test]
-    fn test_mesh_context_detected() {
-        assert!(is_mesh_context(&mesh_ctx()));
+    fn powers(p: &PlannedDownlink) -> Vec<i32> {
+        p.frame.items.iter().map(|i| i.tx_info.as_ref().unwrap().power).collect()
+    }
+
+    /// Runs `f` with the context cache holding `context` for the uplink at `XTIME`, or
+    /// with caching off, and puts the cache back as it was.
+    fn with_context<T>(context: Option<Vec<u8>>, f: impl FnOnce() -> T) -> T {
+        let _g = CACHE_TEST_LOCK.lock().unwrap();
+        clear_context_cache();
+        let was = CONTEXT_CACHING_ENABLED.swap(context.is_some(), Ordering::Relaxed);
+        if let Some(c) = context {
+            cache_context(XTIME, c);
+        }
+        let out = f();
+        clear_context_cache();
+        CONTEXT_CACHING_ENABLED.store(was, Ordering::Relaxed);
+        out
+    }
+
+    /// The items' powers of a Class A and a Class C downlink answering the uplink at
+    /// `XTIME`, with RX1 on `rx1` and RX2 on `rx2`.
+    fn delayed(rc: &RouterConfigState, context: Option<Vec<u8>>, rx1: u32, rx2: u32) -> [Vec<i32>; 2] {
+        with_context(context, || {
+            let a = build_class_a_downlink(&dnmsg(0, Some(XTIME), rx1, rx2), rc, &[0xDE]).unwrap();
+            let c = build_class_c_downlink(&dnmsg(2, Some(XTIME), rx1, rx2), rc, &[0xDE]).unwrap();
+            [powers(&a), powers(&c)]
+        })
+    }
+
+    /// The powers of a Class B downlink, a Class C downlink sent at once and a `dnsched`
+    /// entry, each on `freq`.
+    fn untimed(rc: &RouterConfigState, freq: u32) -> [Vec<i32>; 3] {
+        let b: DownlinkMessage = serde_json::from_value(serde_json::json!({
+            "msgtype": "dnmsg", "dC": 1, "diid": 5, "pdu": "DEAD", "DR": 3, "Freq": freq,
+            "gpstime": 1_400_000_000_000_000i64,
+        }))
+        .unwrap();
+        let entry: ScheduleEntry = serde_json::from_value(serde_json::json!({
+            "pdu": "DEAD", "DR": 3, "Freq": freq, "gpstime": 1_400_000_000_000_000i64,
+        }))
+        .unwrap();
+        [
+            powers(&build_class_b_downlink(&b, rc, &[0xDE]).unwrap()),
+            powers(&build_class_c_downlink(&dnmsg(2, None, L, freq), rc, &[0xDE]).unwrap()),
+            powers(&build_scheduled_downlink(&entry, rc).unwrap()),
+        ]
     }
 
     #[test]
-    fn test_non_mesh_contexts_rejected() {
-        // The 4-byte count_us fallback used by the direct concentratord path.
-        assert!(!is_mesh_context(&[0x01, 0x02, 0x03, 0xf1]));
-        // Right prefix, wrong length.
-        assert!(!is_mesh_context(&[1, 2, 3, 4, 5]));
-        // Right length, wrong prefix.
-        assert!(!is_mesh_context(&[9, 9, 9, 0, 0, 0, 0, 0, 0]));
-        assert!(!is_mesh_context(&[]));
+    fn each_window_carries_the_power_of_its_own_frequency() {
+        let eu868 = rc("EU868", None);
+        assert_eq!(delayed(&eu868, None, L, P), [vec![16, 27], vec![16, 27]]);
+        assert_eq!(untimed(&eu868, P), [vec![27], vec![27], vec![27]]);
+        assert_eq!(untimed(&eu868, L), [vec![16], vec![16], vec![16]]);
     }
 
     #[test]
-    fn test_mesh_downlink_gets_real_power() {
-        assert_eq!(downlink_power(&rc_with_power(16), &mesh_ctx()), 16);
+    fn max_eirp_lowers_every_window() {
+        assert_eq!(delayed(&rc("EU868", Some(14.0)), None, L, P), [vec![14, 14], vec![14, 14]]);
+        assert_eq!(delayed(&rc("EU868", Some(0.0)), None, L, P), [vec![0, 0], vec![0, 0]]);
+        assert_eq!(untimed(&rc("EU868", Some(0.0)), P), [vec![0], vec![0], vec![0]]);
     }
 
     #[test]
-    fn test_direct_path_power_unchanged() {
-        // The direct concentratord path keeps sending power 0, whatever the region's
-        // resolved power.
-        assert_eq!(downlink_power(&rc_with_power(16), &[0x01, 0x02, 0x03, 0xf1]), 0);
+    fn other_regions_carry_their_basic_station_power() {
+        let us915 = rc("US915", None);
+        assert_eq!(delayed(&us915, None, 902_300_000, 923_300_000), [vec![26, 26], vec![26, 26]]);
+        assert_eq!(untimed(&us915, 923_300_000), [vec![26], vec![26], vec![26]]);
+    }
+
+    /// A downlink relayed through Gateway Mesh carries the same power, raised to the
+    /// border gateway's 12 dBm floor.
+    #[test]
+    fn mesh_relayed_windows_are_raised_to_the_floor() {
+        assert_eq!(delayed(&rc("EU868", None), Some(mesh_ctx()), L, P), [vec![16, 27], vec![16, 27]]);
+        assert_eq!(delayed(&rc("EU868", Some(5.0)), Some(mesh_ctx()), L, P), [vec![12, 12], vec![12, 12]]);
+        assert_eq!(delayed(&rc("EU868", Some(0.0)), Some(mesh_ctx()), L, P), [vec![12, 12], vec![12, 12]]);
+        // The same plan without the mesh context: this gateway sends at the planned power.
+        assert_eq!(delayed(&rc("EU868", Some(5.0)), None, L, P), [vec![5, 5], vec![5, 5]]);
+    }
+
+    /// Every item carries the EIRP its duty-cycle band is chosen from, rounded down to
+    /// whole dBm, and never more. Planned values within the power bounds only.
+    #[test]
+    fn power_sent_is_the_planned_eirp_rounded_down() {
+        let plans = [
+            ("EU868", None),
+            ("EU868", Some(14.5)),
+            ("EU868", Some(9.5)),
+            ("EU868", Some(-0.5)),
+            ("US915", Some(21.7)),
+            ("AS923", None),
+        ];
+        for (region, max_eirp) in plans {
+            let rc = rc(region, max_eirp);
+            for (rx1, rx2) in [(L, P), (868_100_000, 869_800_000)] {
+                let built = with_context(None, || {
+                    let a = build_class_a_downlink(&dnmsg(0, Some(XTIME), rx1, rx2), &rc, &[0xDE]).unwrap();
+                    let c = build_class_c_downlink(&dnmsg(2, Some(XTIME), rx1, rx2), &rc, &[0xDE]).unwrap();
+                    let ci = build_class_c_downlink(&dnmsg(2, None, rx1, rx2), &rc, &[0xDE]).unwrap();
+                    [a, c, ci]
+                });
+                for item in built.iter().flat_map(|p| &p.frame.items) {
+                    let tx = item.tx_info.as_ref().unwrap();
+                    let planned = rc.planned_eirp_ddbm(tx.frequency);
+                    assert!(
+                        tx.power * 10 <= planned && planned < tx.power * 10 + 10,
+                        "{region} {max_eirp:?} at {}: power {} for planned {planned}",
+                        tx.frequency,
+                        tx.power
+                    );
+                }
+            }
+        }
     }
 }
 

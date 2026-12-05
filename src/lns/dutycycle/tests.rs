@@ -22,7 +22,6 @@ fn rc() -> RouterConfigState {
         join_eui_ranges: vec![],
         freq_range: (863_000_000, 870_000_000),
         region: "EU868".to_string(),
-        tx_power_dbm: 16,
         nodc: false,
         max_eirp_ddbm: None,
     }

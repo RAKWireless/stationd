@@ -55,9 +55,9 @@ pub struct RouterConfig {
     #[serde(default)]
     pub region: String,
 
-    /// Maximum EIRP in dBm. Absent or null is `None`: an explicit value, 0 included,
-    /// lowers the EIRP the C station plans for the band choice, so whether it was given
-    /// matters.
+    /// Maximum EIRP in dBm. Absent or null is `None`. An explicit value, 0 included, lowers
+    /// the EIRP every downlink carries and is counted at, as on the C station, and in a
+    /// region the C station doesn't know it sets that EIRP, so whether it was given matters.
     #[serde(default)]
     pub max_eirp: Option<f64>,
 

@@ -5,67 +5,162 @@ use chirpstack_api::gw;
 use log::{debug, info, warn};
 
 use super::messages::{RouterConfig, Sx1301Conf};
+use crate::backend::{MAX_POWER_DBM, MIN_POWER_DBM};
 
-/// Default TX power (dBm) when the region is unknown.
-/// Matches the reference station's builtin default (s2e.c: `txpow = 14 * TXPOW_SCALE`).
-const REGION_DEFAULT_DBM: i32 = 14;
-
-/// Lowest TX power (dBm) a ChirpStack Gateway Mesh relay will accept.
-/// `tx_power_to_index()` picks the highest configured entry <= the requested power and
-/// errors when none matches, so anything below the table floor is rejected outright.
+/// Lowest TX power (dBm) a ChirpStack Gateway Mesh border gateway accepts with the region
+/// files it ships: their `mappings.tx_power` table starts at 12 dBm, and
+/// `tx_power_to_index()` refuses any power below the table's first entry. A mesh-relayed
+/// downlink asking for less would be refused outright, so its power is raised to this.
 const MIN_TX_POWER_DBM: i32 = 12;
 
-/// Region default TX power (dBm), mirroring the reference station's region table.
-/// `EU863` is the obsolete alias ChirpStack still sends for `EU868`.
-fn region_default_dbm(region: &str) -> i32 {
-    match region.to_ascii_uppercase().as_str() {
-        "EU868" | "EU863" => 16,
-        _ => REGION_DEFAULT_DBM,
+/// The EIRP, in tenths of dBm, that LoRa Basics Station plans in a region it doesn't know:
+/// its builtin 14 dBm.
+const UNKNOWN_REGION_DDBM: i32 = 140;
+
+/// The regions LoRa Basics Station's region switch knows (`s2e.c`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Region {
+    Eu868,
+    Il915,
+    Kr920,
+    As923_1,
+    Us915,
+    Au915,
+}
+
+impl Region {
+    /// The region a `router_config` names, as Basic Station matches it, ignoring case.
+    /// `EU863`, `US902` and `AS923JP` are its aliases; ChirpStack and The Things Stack send
+    /// `EU863` for EU868. Any other name, `AS923` and `IN865` among them, is a region Basic
+    /// Station doesn't know.
+    fn parse(name: &str) -> Option<Region> {
+        const NAMES: [(&str, Region); 9] = [
+            ("EU868", Region::Eu868),
+            ("EU863", Region::Eu868),
+            ("IL915", Region::Il915),
+            ("KR920", Region::Kr920),
+            ("AS923-1", Region::As923_1),
+            ("AS923JP", Region::As923_1),
+            ("US915", Region::Us915),
+            ("US902", Region::Us915),
+            ("AU915", Region::Au915),
+        ];
+        NAMES
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|&(_, region)| region)
+    }
+
+    /// The EIRP Basic Station plans for a downlink in this region, in tenths of dBm: one
+    /// value, and for EU868 and IL915 another on one frequency range, both ends included.
+    fn planned(self) -> PowerRule {
+        let (default_ddbm, range) = match self {
+            Region::Eu868 => (160, Some(((869_400_000, 869_650_000), 270))),
+            Region::Il915 => (140, Some(((916_200_000, 916_400_000), 200))),
+            Region::Kr920 => (230, None),
+            Region::As923_1 => (130, None),
+            Region::Us915 => (260, None),
+            Region::Au915 => (300, None),
+        };
+        PowerRule { default_ddbm, range }
     }
 }
 
-/// Resolve the downlink TX power from the router_config.
-///
-/// The LNS-supplied `max_eirp` only ever *lowers* the region default (s2e.c applies it as a
-/// cap), and is absent entirely on some LNS -- ChirpStack omits the field. A value of 0 or
-/// below is taken as absent too: a mesh relay can't send at it. The result is clamped to
-/// the mesh relay's floor, since a value below it would be rejected exactly like the legacy
-/// hardcoded `0`.
-fn resolve_tx_power_dbm(region: &str, max_eirp: Option<f64>) -> i32 {
-    let region_default = region_default_dbm(region);
-    let capped = match max_eirp {
-        Some(max) if max > 0.0 => region_default.min(max.round() as i32),
-        _ => region_default,
-    };
+/// The downlink EIRP for a `router_config`, in tenths of dBm: `default_ddbm` everywhere
+/// except on `range` (first and last frequency in Hz, both included), which has its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PowerRule {
+    default_ddbm: i32,
+    range: Option<((u32, u32), i32)>,
+}
 
-    if capped < MIN_TX_POWER_DBM {
-        // Deliberately NOT configurable: the floor belongs to the mesh relay's region
-        // table, so a second copy here would silently drift out of sync. Raising the
-        // power does mean exceeding an LNS-advertised limit, so say so loudly rather
-        // than let it pass unnoticed.
-        warn!(
-            "Derived TX power {} dBm is below the mesh relay minimum {} dBm; raising it. \
-             The LNS advertised max_eirp {} -- verify this is legal for region {}.",
-            capped,
+impl PowerRule {
+    fn at(&self, freq_hz: u32) -> i32 {
+        match self.range {
+            Some(((first, last), ddbm)) if (first..=last).contains(&freq_hz) => ddbm,
+            _ => self.default_ddbm,
+        }
+    }
+
+    /// Every value the rule can give.
+    fn values(&self) -> impl Iterator<Item = i32> {
+        std::iter::once(self.default_ddbm).chain(self.range.map(|(_, ddbm)| ddbm))
+    }
+}
+
+/// Tenths of dBm as dBm, with one decimal only when there is a fraction.
+fn format_ddbm(ddbm: i32) -> String {
+    if ddbm % 10 == 0 {
+        (ddbm / 10).to_string()
+    } else {
+        format!("{:.1}", f64::from(ddbm) / 10.0)
+    }
+}
+
+/// The whole dBm sent for an EIRP in tenths of dBm: rounded down, so a frame never carries
+/// more than the EIRP its duty-cycle band was chosen for, and bounded.
+fn bounded_dbm(ddbm: i32) -> i32 {
+    ddbm.div_euclid(10).clamp(MIN_POWER_DBM, MAX_POWER_DBM)
+}
+
+/// The log line that states a `router_config`'s downlink power, and the warnings it calls
+/// for. Logged once per `router_config`.
+fn describe_tx_power(state: &RouterConfigState) -> (String, Vec<String>) {
+    let rule = state.power_rule();
+    let max_eirp = state
+        .max_eirp_ddbm
+        .map_or_else(|| "absent".to_string(), format_ddbm);
+    let mut line = format!(
+        "Downlink TX power (EIRP; the backend subtracts its configured antenna gain), \
+         region: {}, max_eirp: {}, {} dBm",
+        state.region,
+        max_eirp,
+        format_ddbm(rule.default_ddbm)
+    );
+    if let Some(((first, last), ddbm)) = rule.range {
+        line.push_str(&format!(", {} dBm on {}-{} Hz", format_ddbm(ddbm), first, last));
+    }
+
+    let mut warnings = Vec::new();
+    if Region::parse(&state.region).is_none() {
+        warnings.push(match state.max_eirp_ddbm {
+            Some(_) => format!(
+                "Unrecognized region: {} - downlinks use max_eirp as their EIRP",
+                state.region
+            ),
+            None => format!(
+                "Unrecognized region: {} - downlinks use {} dBm EIRP",
+                state.region,
+                format_ddbm(UNKNOWN_REGION_DDBM)
+            ),
+        });
+    }
+    let lowest = rule.values().min().unwrap_or(rule.default_ddbm);
+    if lowest < MIN_TX_POWER_DBM * 10 {
+        warnings.push(format!(
+            "Planned TX power {} dBm EIRP is below {} dBm: downlinks relayed through Gateway \
+             Mesh are raised to {} dBm; downlinks this gateway sends go out at the planned \
+             power, which on most boards means their lowest gain-table entry",
+            format_ddbm(lowest),
             MIN_TX_POWER_DBM,
-            describe_max_eirp(max_eirp),
-            region
-        );
+            MIN_TX_POWER_DBM
+        ));
+    }
+    if let Some(ddbm) = rule
+        .values()
+        .find(|&ddbm| !(MIN_POWER_DBM..=MAX_POWER_DBM).contains(&ddbm.div_euclid(10)))
+    {
+        warnings.push(format!(
+            "max_eirp {} dBm is outside {}..{} dBm; downlinks are sent at {} dBm",
+            max_eirp,
+            MIN_POWER_DBM,
+            MAX_POWER_DBM,
+            bounded_dbm(ddbm)
+        ));
     }
 
-    capped.max(MIN_TX_POWER_DBM)
+    (line, warnings)
 }
-
-/// `max_eirp` for a log line.
-fn describe_max_eirp(max_eirp: Option<f64>) -> String {
-    max_eirp.map_or_else(|| "absent".to_string(), |v| v.to_string())
-}
-
-/// The EIRP, in tenths of dBm, that LoRa Basics Station plans for every EU868 downlink:
-/// 16 dBm, or 27 dBm on 869.4-869.65 MHz, both ends included (s2e.c `calcTxpow`).
-const EU868_PLANNED_DDBM: i32 = 160;
-const EU868_HIGH_POWER_DDBM: i32 = 270;
-const EU868_HIGH_POWER_HZ: RangeInclusive<u32> = 869_400_000..=869_650_000;
 
 /// Parsed and stored router_config state.
 #[derive(Debug, Clone)]
@@ -86,9 +181,6 @@ pub struct RouterConfigState {
 
     /// Region string.
     pub region: String,
-
-    /// Downlink TX power in dBm, derived from the region and `max_eirp`.
-    pub tx_power_dbm: i32,
 
     /// The LNS turned the duty-cycle limit off.
     pub nodc: bool,
@@ -124,47 +216,68 @@ impl RouterConfigState {
             (0, 0)
         };
 
-        let tx_power_dbm = resolve_tx_power_dbm(&rc.region, rc.max_eirp);
-        info!(
-            "Resolved downlink TX power, region: {}, max_eirp: {}, tx_power: {} dBm",
-            rc.region,
-            describe_max_eirp(rc.max_eirp),
-            tx_power_dbm
-        );
-
-        RouterConfigState {
+        let state = RouterConfigState {
             drs,
             net_ids: rc.net_id.clone(),
             join_eui_ranges,
             freq_range,
             region: rc.region.clone(),
-            tx_power_dbm,
             nodc: rc.nodc,
             max_eirp_ddbm: rc.max_eirp.map(|v| (v * 10.0) as i32),
-        }
-    }
-
-    /// Whether the region is EU868, under either of the names LNSs send.
-    pub fn is_eu868(&self) -> bool {
-        matches!(self.region.to_ascii_uppercase().as_str(), "EU868" | "EU863")
-    }
-
-    /// The EIRP, in tenths of dBm, that LoRa Basics Station plans for a downlink on
-    /// `freq_hz` that carries no power of its own: the region's default, lowered to
-    /// `max_eirp` when that was given and is lower, 0 included. It chooses the duty-cycle
-    /// band of a direct-path frame, which goes to the backend with power 0.
-    pub fn planned_eirp_ddbm(&self, freq_hz: u32) -> i32 {
-        let planned = if !self.is_eu868() {
-            REGION_DEFAULT_DBM * 10
-        } else if EU868_HIGH_POWER_HZ.contains(&freq_hz) {
-            EU868_HIGH_POWER_DDBM
-        } else {
-            EU868_PLANNED_DDBM
         };
-        match self.max_eirp_ddbm {
-            Some(max) => planned.min(max),
-            None => planned,
+
+        let (line, warnings) = describe_tx_power(&state);
+        info!("{}", line);
+        for w in warnings {
+            warn!("{}", w);
         }
+
+        state
+    }
+
+    /// Whether the region is EU868, under any of the names Basic Station accepts for it.
+    pub fn is_eu868(&self) -> bool {
+        Region::parse(&self.region) == Some(Region::Eu868)
+    }
+
+    /// The downlink EIRP rule as LoRa Basics Station applies it. In a region it knows, the
+    /// region's values, each lowered to `max_eirp` when that was given and is lower, 0 and
+    /// below included. In a region it doesn't know, 14 dBm, replaced by `max_eirp` whatever
+    /// its value, with no frequency range of its own.
+    fn power_rule(&self) -> PowerRule {
+        match Region::parse(&self.region) {
+            Some(region) => {
+                let planned = region.planned();
+                let lower = |ddbm: i32| self.max_eirp_ddbm.map_or(ddbm, |max| ddbm.min(max));
+                PowerRule {
+                    default_ddbm: lower(planned.default_ddbm),
+                    range: planned.range.map(|(range, ddbm)| (range, lower(ddbm))),
+                }
+            }
+            None => PowerRule {
+                default_ddbm: self.max_eirp_ddbm.unwrap_or(UNKNOWN_REGION_DDBM),
+                range: None,
+            },
+        }
+    }
+
+    /// The EIRP, in tenths of dBm, of a downlink on `freq_hz`, as Basic Station plans it.
+    /// It chooses the frame's duty-cycle band, and the power the frame carries is this
+    /// value in whole dBm, so the two can't disagree.
+    pub fn planned_eirp_ddbm(&self, freq_hz: u32) -> i32 {
+        self.power_rule().at(freq_hz)
+    }
+
+    /// The TX power, in dBm, of a downlink on `freq_hz` sent by this gateway: the planned
+    /// EIRP rounded down and bounded. The backend subtracts its configured antenna gain.
+    pub fn tx_power_dbm(&self, freq_hz: u32) -> i32 {
+        bounded_dbm(self.planned_eirp_ddbm(freq_hz))
+    }
+
+    /// The TX power, in dBm, of a downlink on `freq_hz` relayed through Gateway Mesh: the
+    /// same as for this gateway, raised to the lowest power the border gateway accepts.
+    pub fn mesh_tx_power_dbm(&self, freq_hz: u32) -> i32 {
+        self.tx_power_dbm(freq_hz).max(MIN_TX_POWER_DBM)
     }
 
     /// Look up DR index from SF and BW (kHz).
@@ -902,43 +1015,187 @@ mod tests {
         );
     }
 
+    /// Basic Station's EIRP for each region it knows, under every name it accepts, at each
+    /// edge of a frequency range with its own value; 14 dBm in a region it doesn't know.
     #[test]
-    fn test_region_default_eu868_and_obsolete_alias() {
-        // ChirpStack reports the obsolete "EU863"; the reference station maps it to EU868.
-        assert_eq!(region_default_dbm("EU868"), 16);
-        assert_eq!(region_default_dbm("EU863"), 16);
-        assert_eq!(region_default_dbm("eu863"), 16);
+    fn planned_eirp_follows_basic_station_regions() {
+        let cases: &[(&str, u32, i32)] = &[
+            ("EU868", 867_100_000, 160),
+            ("EU868", 869_399_999, 160),
+            ("EU868", 869_400_000, 270),
+            ("EU868", 869_525_000, 270),
+            ("EU868", 869_650_000, 270),
+            ("EU868", 869_650_001, 160),
+            ("EU863", 869_525_000, 270),
+            ("eu868", 869_525_000, 270),
+            ("IL915", 916_199_999, 140),
+            ("IL915", 916_200_000, 200),
+            ("IL915", 916_300_000, 200),
+            ("IL915", 916_400_000, 200),
+            ("IL915", 916_500_000, 140),
+            ("KR920", 922_100_000, 230),
+            ("AS923-1", 923_200_000, 130),
+            ("AS923JP", 923_200_000, 130),
+            ("US915", 923_300_000, 260),
+            ("US902", 923_300_000, 260),
+            ("AU915", 923_300_000, 300),
+            ("AS923", 923_200_000, 140),
+            ("IN865", 866_550_000, 140),
+            ("", 868_100_000, 140),
+        ];
+        for &(region, freq, ddbm) in cases {
+            let rc = rc_with_max_eirp(region, None);
+            assert_eq!(rc.planned_eirp_ddbm(freq), ddbm, "{region:?} at {freq}");
+        }
+        assert!(rc_with_max_eirp("eu863", None).is_eu868());
+        assert!(!rc_with_max_eirp("AS923", None).is_eu868());
+    }
+
+    /// In a region Basic Station knows, `max_eirp` only lowers each value, 0 and below
+    /// included. In one it doesn't know, it replaces the 14 dBm whatever its value.
+    #[test]
+    fn max_eirp_lowers_known_regions_and_sets_unknown_ones() {
+        let cases: &[(&str, f64, u32, i32)] = &[
+            ("EU868", 30.0, 869_525_000, 270),
+            ("EU868", 20.0, 867_100_000, 160),
+            ("EU868", 20.0, 869_525_000, 200),
+            ("EU868", 14.5, 867_100_000, 145),
+            ("EU868", 0.0, 869_525_000, 0),
+            ("EU868", -3.0, 867_100_000, -30),
+            ("IL915", 16.0, 916_300_000, 160),
+            ("IL915", 16.0, 916_500_000, 140),
+            ("US915", 30.0, 923_300_000, 260),
+            ("US915", 21.0, 923_300_000, 210),
+            ("AS923", 20.0, 923_200_000, 200),
+            ("IN865", 5.0, 866_550_000, 50),
+        ];
+        for &(region, max_eirp, freq, ddbm) in cases {
+            let rc = rc_with_max_eirp(region, Some(max_eirp));
+            assert_eq!(rc.planned_eirp_ddbm(freq), ddbm, "{region} with {max_eirp} at {freq}");
+        }
+    }
+
+    /// The power sent is the planned EIRP rounded down to whole dBm and bounded. A frame
+    /// relayed through Gateway Mesh is raised to the border gateway's floor.
+    #[test]
+    fn tx_power_rounds_down_and_is_bounded() {
+        // (region, max_eirp, frequency, power sent directly, power sent through the mesh)
+        let cases: &[(&str, Option<f64>, u32, i32, i32)] = &[
+            ("EU868", None, 867_100_000, 16, 16),
+            ("EU868", None, 869_525_000, 27, 27),
+            ("EU868", Some(14.0), 869_525_000, 14, 14),
+            ("EU868", Some(14.5), 867_100_000, 14, 14),
+            ("EU868", Some(9.5), 869_800_000, 9, 12),
+            ("EU868", Some(5.0), 869_525_000, 5, 12),
+            ("EU868", Some(0.0), 869_525_000, 0, 12),
+            ("EU868", Some(-0.5), 869_525_000, -1, 12),
+            ("EU868", Some(-200.0), 867_100_000, MIN_POWER_DBM, 12),
+            ("US915", None, 923_300_000, 26, 26),
+            ("AU915", None, 923_300_000, 30, 30),
+            ("IN865", None, 866_550_000, 14, 14),
+            ("IN865", Some(1000.0), 866_550_000, MAX_POWER_DBM, MAX_POWER_DBM),
+        ];
+        for &(region, max_eirp, freq, direct, mesh) in cases {
+            let rc = rc_with_max_eirp(region, max_eirp);
+            assert_eq!(rc.tx_power_dbm(freq), direct, "{region} with {max_eirp:?} at {freq}");
+            assert_eq!(rc.mesh_tx_power_dbm(freq), mesh, "{region} with {max_eirp:?} at {freq}");
+        }
+    }
+
+    /// The duty cycle charges a frame to the band of its planned EIRP, and Concentratord,
+    /// whose EU868 band table is the same, picks the band of the power the frame carries.
+    /// They agree on every band and edge, except on 869.7-870 MHz with a planned EIRP
+    /// strictly between 9 and 10 dBm: rounded down to 9, it falls in the entry with no
+    /// limit, while stationd counts band Q at 1 %, the stricter of the two.
+    #[test]
+    fn band_of_power_sent_matches_band_charged() {
+        use crate::dutycycle::{band, Band};
+        let freqs = [
+            863_000_000, 864_999_999, 865_000_000, 867_100_000, 867_999_999, 868_000_000,
+            868_100_000, 868_599_999, 868_600_000, 868_700_000, 869_199_999, 869_200_000,
+            869_399_999, 869_400_000, 869_525_000, 869_649_999, 869_650_000, 869_700_000,
+            869_800_000, 869_999_999, 870_000_000,
+        ];
+        let max_eirps = std::iter::once(None).chain((-50..=300).map(|t| Some(f64::from(t) / 10.0)));
+        let mut exceptions = 0;
+        for max_eirp in max_eirps {
+            let rc = rc_with_max_eirp("EU868", max_eirp);
+            for freq in freqs {
+                let planned = rc.planned_eirp_ddbm(freq);
+                let sent = band(freq, rc.tx_power_dbm(freq) * 10);
+                if (869_700_000..870_000_000).contains(&freq) && (91..=99).contains(&planned) {
+                    assert_eq!(band(freq, planned), Some(Band::Q), "{max_eirp:?} at {freq}");
+                    assert_eq!(sent, Some(Band::QLow), "{max_eirp:?} at {freq}");
+                    exceptions += 1;
+                } else {
+                    assert_eq!(band(freq, planned), sent, "{max_eirp:?} at {freq}");
+                }
+            }
+        }
+        assert!(exceptions > 0, "the 9-10 dBm case was exercised");
+    }
+
+    /// Concentratord subtracts its antenna gain from the power in `i8` arithmetic, which
+    /// wraps in release builds. Within the bounds it can't wrap for any plausible gain.
+    #[test]
+    fn bounded_power_minus_antenna_gain_fits_i8() {
+        for gain in -20..=30 {
+            for power in [MIN_POWER_DBM, MAX_POWER_DBM] {
+                assert!(i8::try_from(power - gain).is_ok(), "{power} - {gain}");
+            }
+        }
     }
 
     #[test]
-    fn test_region_default_unknown_falls_back() {
-        assert_eq!(region_default_dbm("US915"), REGION_DEFAULT_DBM);
-        assert_eq!(region_default_dbm(""), REGION_DEFAULT_DBM);
-    }
+    fn tx_power_log_line_and_warnings() {
+        const PREFIX: &str = "Downlink TX power (EIRP; the backend subtracts its configured antenna gain), ";
+        let below_12 = |lowest: &str| {
+            format!(
+                "Planned TX power {lowest} dBm EIRP is below 12 dBm: downlinks relayed through \
+                 Gateway Mesh are raised to 12 dBm; downlinks this gateway sends go out at the \
+                 planned power, which on most boards means their lowest gain-table entry"
+            )
+        };
 
-    #[test]
-    fn test_absent_max_eirp_uses_region_default() {
-        // ChirpStack omits max_eirp entirely -> serde default 0.0. Using it directly
-        // would yield power 0, which the mesh relay rejects.
-        assert_eq!(resolve_tx_power_dbm("EU863", None), 16);
-        // The mesh TX power takes an explicit 0 as absent: a relay can't send at it.
-        assert_eq!(resolve_tx_power_dbm("EU863", Some(0.0)), 16);
-    }
+        let (line, warnings) = describe_tx_power(&rc_with_max_eirp("EU863", None));
+        assert_eq!(
+            line,
+            format!("{PREFIX}region: EU863, max_eirp: absent, 16 dBm, 27 dBm on 869400000-869650000 Hz")
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
 
-    #[test]
-    fn test_max_eirp_only_lowers() {
-        // A cap below the region default lowers it...
-        assert_eq!(resolve_tx_power_dbm("EU868", Some(14.0)), 14);
-        // ...but never raises it.
-        assert_eq!(resolve_tx_power_dbm("EU868", Some(27.0)), 16);
-    }
+        let (line, warnings) = describe_tx_power(&rc_with_max_eirp("US915", Some(14.5)));
+        assert_eq!(line, format!("{PREFIX}region: US915, max_eirp: 14.5, 14.5 dBm"));
+        assert!(warnings.is_empty(), "{warnings:?}");
 
-    #[test]
-    fn test_result_is_clamped_to_mesh_floor() {
-        // Below the relay's table floor the downlink would be rejected exactly like the
-        // legacy hardcoded 0, so clamp up.
-        assert_eq!(resolve_tx_power_dbm("EU868", Some(5.0)), MIN_TX_POWER_DBM);
-        assert_eq!(resolve_tx_power_dbm("US915", Some(1.0)), MIN_TX_POWER_DBM);
+        let (line, warnings) = describe_tx_power(&rc_with_max_eirp("EU868", Some(5.0)));
+        assert_eq!(
+            line,
+            format!("{PREFIX}region: EU868, max_eirp: 5, 5 dBm, 5 dBm on 869400000-869650000 Hz")
+        );
+        assert_eq!(warnings, vec![below_12("5")]);
+
+        let (line, warnings) = describe_tx_power(&rc_with_max_eirp("IN865", None));
+        assert_eq!(line, format!("{PREFIX}region: IN865, max_eirp: absent, 14 dBm"));
+        assert_eq!(warnings, vec!["Unrecognized region: IN865 - downlinks use 14 dBm EIRP".to_string()]);
+
+        let (_, warnings) = describe_tx_power(&rc_with_max_eirp("IN865", Some(1000.0)));
+        assert_eq!(
+            warnings,
+            vec![
+                "Unrecognized region: IN865 - downlinks use max_eirp as their EIRP".to_string(),
+                "max_eirp 1000 dBm is outside -30..50 dBm; downlinks are sent at 50 dBm".to_string(),
+            ]
+        );
+
+        let (_, warnings) = describe_tx_power(&rc_with_max_eirp("EU868", Some(-200.0)));
+        assert_eq!(
+            warnings,
+            vec![
+                below_12("-200"),
+                "max_eirp -200 dBm is outside -30..50 dBm; downlinks are sent at -30 dBm".to_string(),
+            ]
+        );
     }
 
     fn rc_with_max_eirp(region: &str, max_eirp: Option<f64>) -> RouterConfigState {

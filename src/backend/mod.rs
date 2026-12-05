@@ -16,6 +16,14 @@ pub mod semtech_udp;
 
 static BACKEND: OnceCell<Box<dyn Backend + Sync + Send>> = OnceCell::const_new();
 
+/// Bounds on the TX power stationd asks a backend for, in dBm EIRP. Concentratord casts
+/// the power to `i8` and then subtracts its antenna gain in `i8` arithmetic, which wraps
+/// in release builds: a power near -128 would come out at the top of the gain table. Within
+/// these bounds the subtraction can't wrap for any antenna gain from -77 to +98 dBi, and
+/// every gain table lies well inside them, so the bound changes nothing a radio can send.
+pub(crate) const MIN_POWER_DBM: i32 = -30;
+pub(crate) const MAX_POWER_DBM: i32 = 50;
+
 /// A command went out but no reply came in time, so the backend may still have acted on
 /// it: for a downlink, queued the frame. Callers that must stay on the safe side treat
 /// every failed send as "may have been queued"; this names the case in logs and tests.

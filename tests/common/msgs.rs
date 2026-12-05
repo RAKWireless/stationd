@@ -129,6 +129,14 @@ pub fn eu868_with_duty_cycle() -> Value {
     rc
 }
 
+/// `eu868_router_config` without `max_eirp`, as ChirpStack sends it, so every downlink
+/// carries the region's own EIRP (27 dBm on 869.4-869.65 MHz rather than 16).
+pub fn eu868_without_max_eirp() -> Value {
+    let mut rc = eu868_router_config();
+    rc.as_object_mut().unwrap().remove("max_eirp");
+    rc
+}
+
 /// A Class A `dnmsg` answering `updf`, at DR0 in both windows, on `rx1` and `rx2`. Its
 /// 17-byte frame takes 1 155 146 µs at SF12 without a CRC, so a 0.1 % band (3.6 s in the
 /// hour) takes three and a 1 % band (36 s) takes 31.

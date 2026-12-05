@@ -523,6 +523,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mesh_context_detected() {
+        // [1,2,3] + relay_id(4) + uplink_id(2)
+        assert!(is_mesh_context(&[1, 2, 3, 0xf1, 0x0c, 0xab, 0x4e, 0x02, 0xee]));
+    }
+
+    #[test]
+    fn non_mesh_contexts_rejected() {
+        // The 4-byte count_us fallback used by the direct concentratord path.
+        assert!(!is_mesh_context(&[0x01, 0x02, 0x03, 0xf1]));
+        // Right prefix, wrong length.
+        assert!(!is_mesh_context(&[1, 2, 3, 4, 5]));
+        // Right length, wrong prefix.
+        assert!(!is_mesh_context(&[9, 9, 9, 0, 0, 0, 0, 0, 0]));
+        assert!(!is_mesh_context(&[]));
+    }
+
+    #[test]
     fn discovery_base_rules() {
         let mut conf = Configuration::default();
         conf.lns.server = "wss://configured:8887".into();

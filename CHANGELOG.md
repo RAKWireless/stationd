@@ -17,7 +17,8 @@ All notable changes to this project are documented here.
 - A `router_config` is validated before it is used; an unparseable or invalid plan, or one the backend does not accept, closes the LNS connection, which reconnects.
 - A missing LoRa standard bandwidth or spreading factor, or a missing FSK bandwidth, in `router_config` goes to the backend as 0, the radio's default, as in Basic Station.
 - Downlinks carry no payload CRC unless the LNS sets `addcrc` in the `dnmsg` or `dnsched` entry, as in Basic Station.
-- A `router_config` `max_eirp` the LNS sends counts for the duty cycle's band choice whatever its value, 0 included; the mesh TX power still drops only for a value above 0.
+- Downlinks carry Basic Station's EIRP for the region and frequency (EU868: 16 dBm, 27 on 869.4–869.65 MHz), lowered by `max_eirp`, instead of 0; check the backend's `antenna_gain`.
+- A `router_config` `max_eirp` the LNS sends lowers every downlink's EIRP whatever its value, 0 included, mesh-relayed ones too, and sets it in a region Basic Station doesn't know.
 
 ### Added
 - CUPS-provided credentials and URIs are applied, committed atomically in `credentials_dir` with the previous generation kept as a backup.

@@ -8,6 +8,8 @@ use serde::de::Error;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
+use crate::backend::MAX_POWER_DBM;
+
 const PROTOCOL_VERSION: u8 = 0x02;
 
 #[derive(PartialEq, Eq, Debug)]
@@ -591,7 +593,12 @@ impl PullResp {
                         Some(gw::timing::Parameters::Immediately(_))
                     ),
                     rfch: 0,
-                    powe: tx_info.power as u8,
+                    // The protocol defines `powe` as an unsigned integer, and
+                    // chirpstack-udp-forwarder parses it as a u8: a negative or larger value
+                    // fails its whole PULL_RESP, no TX_ACK comes back, and stationd would then
+                    // count as sent a frame that never went out. A power below 0 dBm only
+                    // selects the gain table's first entry anyway.
+                    powe: tx_info.power.clamp(0, MAX_POWER_DBM) as u8,
                     ant: tx_info.antenna as u8,
                     brd: tx_info.board as u8,
                     tmst: match timing_params {
@@ -1327,6 +1334,45 @@ mod test {
             },
             pl
         );
+    }
+
+    /// `powe` is unsigned in the protocol, and chirpstack-udp-forwarder refuses anything
+    /// that isn't a `u8`: the power is sent within 0..=50 and never wraps.
+    #[test]
+    fn powe_is_bounded_and_never_wraps() {
+        for (power, powe) in [(27, 27), (16, 16), (0, 0), (-3, 0), (200, 50)] {
+            let pl = gw::DownlinkFrame {
+                items: vec![gw::DownlinkFrameItem {
+                    phy_payload: vec![1, 2, 3, 4],
+                    tx_info: Some(gw::DownlinkTxInfo {
+                        frequency: 869525000,
+                        power,
+                        modulation: Some(gw::Modulation {
+                            parameters: Some(gw::modulation::Parameters::Lora(
+                                gw::LoraModulationInfo {
+                                    bandwidth: 125000,
+                                    spreading_factor: 12,
+                                    code_rate: gw::CodeRate::Cr45.into(),
+                                    polarization_inversion: true,
+                                    ..Default::default()
+                                },
+                            )),
+                        }),
+                        timing: Some(gw::Timing {
+                            parameters: Some(gw::timing::Parameters::Immediately(
+                                gw::ImmediatelyTimingInfo {},
+                            )),
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let pl = PullResp::from_proto(&pl, 0, 1).unwrap();
+            let json = serde_json::to_value(&pl.payload.txpk).unwrap();
+            assert_eq!(json["powe"], serde_json::json!(powe), "power {}", power);
+        }
     }
 
     #[test]

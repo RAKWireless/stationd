@@ -251,6 +251,27 @@ stationd sends `dntxed` only when the backend accepted one of a downlink's windo
 - **Semtech UDP.** The result comes from the forwarder's `TX_ACK`. A forwarder that sends none within 1 s has the downlink assumed accepted, and is reported once in the log; a lost `TX_ACK` looks the same.
 - **Concentratord.** A downlink is sent once. A reply slower than 500 ms is reported as a failure that may have been queued.
 
+### Downlink TX power
+
+Every downlink carries the EIRP LoRa Basics Station would transmit at for the region and frequency, so the radio uses the matching entry of its gain table. Up to 0.4.0, stationd asked for power 0, and the radio used its lowest entry.
+
+| Region (other names accepted) | EIRP |
+|---|---|
+| EU868 (`EU863`) | 16 dBm; 27 dBm on 869.4–869.65 MHz, both ends included, where RX2 is |
+| IL915 | 14 dBm; 20 dBm on 916.2–916.4 MHz |
+| KR920 | 23 dBm |
+| AS923-1 (`AS923JP`) | 13 dBm |
+| US915 (`US902`) | 26 dBm |
+| AU915 | 30 dBm |
+| Any other (`AS923`, `IN865`, `RU864`, `CN470`, …) | 14 dBm, with a warning |
+
+- **`max_eirp`.** A `router_config.max_eirp` lowers these values when it is lower, 0 and below included, as on Basic Station. In a region outside the table it replaces the 14 dBm, so it may raise it. ChirpStack and The Things Stack leave it out.
+- **Whole dBm, bounded.** A fractional EIRP is rounded down, and the power stays within −30…50 dBm, with a warning when a `max_eirp` falls outside. The Semtech UDP backend sends `powe` within 0…50, because the protocol defines it unsigned.
+- **The antenna gain is the backend's.** The power is EIRP: Concentratord and the packet forwarder subtract their configured `antenna_gain` before choosing a gain-table entry. Concentratord's default is 2 dBi, which ConnectOS ships for every board, outdoor ones included; Semtech's packet forwarders default to 0. Set it to your antenna's gain minus the cable loss. Left at 2 dBi with a 6 dBi antenna, RX2 radiates about 31 dBm EIRP, where EU868 allows 29.15 dBm on 869.4–869.65 MHz. With an antenna above about 4 dBi, a board whose lowest gain entry is 12 dBm is already above 16 dBm EIRP on the 1 % bands, whatever stationd asks for.
+- **Gateway Mesh.** A downlink relayed through Gateway Mesh carries the same power, raised to 12 dBm when lower: the border gateway refuses any power below its `mappings.tx_power` table, which starts at 12 dBm in the region files Gateway Mesh ships.
+- **Older UDP packet forwarders.** Semtech's SX1301 packet forwarder v4.0.1 and the picoGW packet forwarder accept only a power that, less their antenna gain, is exactly an entry of their gain table, and refuse the window with `TX_POWER` otherwise: AU915's 30 dBm, a `max_eirp` between entries, or a region value shifted by a non-zero `antenna_gain`. stationd then tries the next window. Use a forwarder that takes the nearest lower entry instead, such as Semtech's SX1302 packet forwarder or an SX1301 forwarder patched to do so.
+- **The log.** Each `router_config` logs the rule, for example `Downlink TX power (EIRP; the backend subtracts its configured antenna gain), region: EU868, max_eirp: absent, 16 dBm, 27 dBm on 869400000-869650000 Hz`.
+
 ### Authentication Modes
 
 | Mode | `ca_cert` | `tls_cert` | `tls_key` | Description |
@@ -429,13 +450,14 @@ checked.
   `dntxed` is sent, and a warning names each window's band and why it was refused; the
   windows read `DUTY_CYCLE_OVERFLOW`. Class B frames and `dnsched` entries are checked the
   same way. A refused `dnsched` entry is logged, and the schedule goes on.
-- **The power that chooses the band.** Downlinks that aren't relayed by Gateway Mesh go to
-  the backend with power 0, which names no EIRP, so stationd chooses their band from the
-  EIRP Basic Station plans: 16 dBm, or 27 dBm on 869.4–869.65 MHz (both ends included),
-  each lowered to `router_config.max_eirp` when that is lower. Any `max_eirp` the LNS sends
-  counts, 0 included: with `max_eirp` 9 or less, frames on 869.7–870 MHz fall in the row
-  with no limit. The TX power stationd asks of Gateway Mesh uses the same field
-  differently: only a `max_eirp` above 0 lowers it.
+- **The power that chooses the band.** A frame's band comes from the EIRP its power is
+  taken from ([Downlink TX power](#downlink-tx-power)): 16 dBm, or 27 dBm on
+  869.4–869.65 MHz (both ends included), each lowered to `router_config.max_eirp` when
+  that is lower, 0 included. With `max_eirp` 9 or less, frames on 869.7–870 MHz fall in
+  the row with no limit. The frame carries that EIRP rounded down to whole dBm, so
+  Concentratord, whose band table is the same, puts it in the same band. The one exception
+  is a `max_eirp` strictly between 9 and 10 dBm on 869.7–870 MHz: stationd counts the 1 %
+  row, and Concentratord the row with no limit.
 - **`nodc`.** `router_config.nodc: true` lifts the limit, as on Basic Station. A frame no
   row allows is still refused, and airtime is still counted, so when `nodc` goes off again
   the hour that passed is judged. stationd logs each change.
@@ -479,8 +501,9 @@ checked.
 - **Concentratord's `ENFORCE_DC`.** For the traffic stationd has counted since it started,
   `ENFORCE_DC` refuses nothing stationd let through. It also counts what stationd can't
   see: the hour before stationd restarted, Gateway Mesh's frames, and the backend's
-  beacons. It chooses a band for power 0 by its own rule, never stricter than stationd's.
-  Leave it as you have it, except on a Gateway Mesh border gateway, as above.
+  beacons. It chooses the same band as stationd, apart from the 9–10 dBm case above,
+  where it is the laxer. Leave it as you have it, except on a Gateway Mesh border gateway,
+  as above.
 - **Compared with Basic Station.** Given the same traffic, stationd is at most stricter.
   Counting a frame from when it is queued, it may move a later frame to RX2, or refuse it,
   while an earlier frame waits; Basic Station counts a frame once it is on air and checks
@@ -649,9 +672,11 @@ deployment, remote gateways relay uplinks to a border gateway via LoRa concentra
 communication. The border gateway runs Gateway Mesh between Concentratord and
 stationd, which forwards the aggregated traffic to the LNS. Requires
 `context_caching = true` so that the full `rx_info.context` blob (carrying mesh relay
-metadata) is preserved through the uplink/downlink round-trip. stationd doesn't check the
-duty cycle of mesh-relayed downlinks: turn on Concentratord's `ENFORCE_DC` on the border
-gateway (see [EU868 duty cycle](#eu868-duty-cycle)).
+metadata) is preserved through the uplink/downlink round-trip. Mesh-relayed downlinks
+carry the region's EIRP, raised to the 12 dBm the border gateway accepts at least (see
+[Downlink TX power](#downlink-tx-power)). stationd doesn't check their duty cycle: turn on
+Concentratord's `ENFORCE_DC` on the border gateway (see
+[EU868 duty cycle](#eu868-duty-cycle)).
 
 ![Gateway Mesh](assets/topology-4-gateway-mesh.svg)
 
