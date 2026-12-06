@@ -4,7 +4,7 @@
   repository = "https://github.com/RAKWireless/stationd"
   homepage = "https://www.rakwireless.com/"
   license = "MIT AND BSD-3-Clause"
-  version = "0.4.0"
+  version = "0.5.0"
   authors = ["RAKwireless"]
   edition = "2024"
   publish = false

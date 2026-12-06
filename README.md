@@ -63,7 +63,7 @@ Version 0.4.0 renamed the project, its binary, packages, services and paths from
 | UCI config | `/etc/config/rak-basicstation` | `/etc/config/stationd` (same sections and options) |
 | OpenWrt CUPS credentials | `/etc/rak-basicstation/credentials` | `/etc/stationd/credentials` |
 | Docker image | `rak-basicstation` | `rakwireless/stationd` |
-| Syslog tag, version reported to LNS and CUPS | `rak-basicstation v0.3.x (…)` | `stationd v0.4.0 (…)` |
+| Syslog tag, version reported to LNS and CUPS | `rak-basicstation v0.3.x (…)` | `stationd v<version> (…)` |
 
 All three package formats follow two rules when they find an old installation:
 
@@ -73,7 +73,7 @@ All three package formats follow two rules when they find an old installation:
 **Debian / Ubuntu.** Install the new package with apt, which removes the old one:
 
 ```sh
-sudo apt install ./stationd_0.4.0-1_amd64.deb
+sudo apt install ./stationd_0.5.0-1_amd64.deb
 ```
 
 The old `/etc/rak-basicstation/rak-basicstation.toml` is copied into `/etc/stationd/stationd.toml` on this first install. Once you have checked the new service (`systemctl status stationd`), remove what is left of the old package with `sudo apt purge rak-basicstation`.

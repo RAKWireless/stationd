@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented here.
 
-## [Unreleased]
+## [0.5.0] — 2026-12-06
 
 ### Changed
 - A configured `ca_cert` is now the only trust anchor for the LNS and CUPS, as in Basic Station; it used to be added to the system roots.

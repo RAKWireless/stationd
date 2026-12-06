@@ -1,7 +1,7 @@
 # Product Requirements Document — stationd
 
-**Version**: 0.4.0
-**Date**: 2026-12-01
+**Version**: 0.5.0
+**Date**: 2026-12-06
 **Status**: Active Development
 
 ## 1. Overview
