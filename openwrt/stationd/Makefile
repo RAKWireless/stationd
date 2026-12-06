@@ -6,7 +6,7 @@ PKG_RELEASE:=1
 
 PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.gz
 PKG_SOURCE_URL:=https://codeload.github.com/RAKWireless/stationd/tar.gz/v$(PKG_VERSION)?
-PKG_HASH:=789c895a47fb8f47184108e6a9b44c8deb70b137396b0435056a08b06cd2f3c2
+PKG_HASH:=c206fed2fba9a806ed3df061959c084af6b57590f36a6d0c36d9a96f7a26187d
 
 PKG_MAINTAINER:=Xose Pérez <xose.perez@rakwireless.com>
 PKG_LICENSE:=MIT BSD-3-Clause
