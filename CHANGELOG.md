@@ -2,6 +2,11 @@
 
 All notable changes to this project are documented here.
 
+## [Unreleased]
+
+### Fixed
+- The RAK mipsel `.ipk` is packed in the tar format OpenWrt's opkg installs, with its files owned by root; opkg refused the previous one as "Malformed package file".
+
 ## [0.5.0] — 2026-12-06
 
 ### Changed

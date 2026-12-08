@@ -50,8 +50,12 @@ Maintainer: RAK Wireless
 Description: ${PACKAGE_DESCRIPTION}
 EOF
 
-# Build the .ipk
-opkg-build "${PACKAGE_DIR}" .
+# Build the .ipk. -c packs the outer archive as a gzipped tar: OpenWrt's opkg (ConnectOS's
+# included) reads only that, and refuses opkg-build's default Debian-style ar archive as
+# "Malformed package file". -o/-g record the files as root's: opkg installs them with the
+# owner recorded in the package, so without them the binary and init script that run as
+# root would belong to whatever uid built the package.
+opkg-build -c -o 0 -g 0 "${PACKAGE_DIR}" .
 
 # Cleanup
 rm -rf "${PACKAGE_DIR}"
