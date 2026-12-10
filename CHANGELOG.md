@@ -9,6 +9,8 @@ All notable changes to this project are documented here.
 
 ### Fixed
 - stationd started while Concentratord restarts, or before it runs, waits for it: it retries the gateway-ID read, logging each failure, every 1 s and then up to every 5 s. It used to exit and wait for the service manager to start it again.
+- Frames the radio hears that aren't uplinks, such as a nearby gateway's downlinks and join accepts, are dropped with a debug line naming their type. They were logged as errors on the Concentratord backend and as warnings on the UDP backend, and with the context cache on, their context was cached.
+- "Setting up … backend" is logged once at start, not twice.
 - A setup error that stops stationd is logged before it exits. It used to reach only stderr, which the OpenWrt service doesn't keep.
 - The RAK mipsel `.ipk` is packed in the tar format OpenWrt's opkg installs, with its files owned by root; opkg refused the previous one as "Malformed package file".
 

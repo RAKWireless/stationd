@@ -412,6 +412,15 @@ pub async fn send_uplink(frame: &gw::UplinkFrame) -> Result<()> {
         }
     }
 
+    let uplink_id = frame.rx_info.as_ref().map(|v| v.uplink_id).unwrap_or_default();
+    // A gateway in range sends downlinks that this radio hears too: normal traffic, so
+    // dropped quietly, and before anything is cached or counted for it.
+    if let Some((mtype, what)) = uplink::not_forwarded(&frame.phy_payload) {
+        debug!("Not forwarding {} (MType {}), uplink_id: {}", what, mtype, uplink_id);
+        return Ok(());
+    }
+    info!("Received uplink frame, uplink_id: {}", uplink_id);
+
     let sender = {
         let s = WS_SENDER.read().unwrap();
         s.clone()

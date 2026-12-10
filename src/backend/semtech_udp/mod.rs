@@ -351,10 +351,6 @@ async fn handle_push_data(state: &Arc<State>, data: &[u8], remote: &SocketAddr) 
             continue;
         }
 
-        info!(
-            "Received uplink frame, uplink_id: {}",
-            uf.rx_info.as_ref().map(|v| v.uplink_id).unwrap_or_default(),
-        );
         if let Err(e) = crate::lns::send_uplink(uf).await {
             warn!("Send uplink to LNS error: {}", e);
         }

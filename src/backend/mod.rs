@@ -71,7 +71,6 @@ pub async fn setup(conf: &Configuration) -> Result<()> {
     match conf.backend.enabled {
         #[cfg(feature = "semtech_udp")]
         BackendType::SemtechUdp => {
-            info!("Setting up Semtech UDP Packet Forwarder backend");
             let b = semtech_udp::Backend::setup(conf).await?;
             BACKEND
                 .set(Box::new(b))
@@ -79,7 +78,6 @@ pub async fn setup(conf: &Configuration) -> Result<()> {
         }
         #[cfg(feature = "concentratord")]
         BackendType::Concentratord => {
-            info!("Setting up ChirpStack Concentratord backend");
             let b = concentratord::Backend::setup(conf).await?;
             BACKEND
                 .set(Box::new(b))

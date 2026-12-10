@@ -7,6 +7,23 @@ use super::messages::{
 };
 use super::router_config::RouterConfigState;
 
+/// What a received frame is, if stationd doesn't forward it: the frames the radio hears
+/// that aren't uplinks (a nearby gateway's join accepts and downlinks), and rejoin requests,
+/// which Basic Station doesn't forward either (it only takes one 23 bytes long, and none
+/// is). `None` for the frames that go to the LNS: join requests, data uplinks and
+/// proprietary frames, and for an empty frame, which is an error.
+pub(crate) fn not_forwarded(phy: &[u8]) -> Option<(u8, &'static str)> {
+    let mtype = (phy.first()? >> 5) & 0x07;
+    let what = match mtype {
+        0b001 => "a join accept",
+        0b011 => "an unconfirmed downlink",
+        0b101 => "a confirmed downlink",
+        0b110 => "a rejoin request",
+        _ => return None,
+    };
+    Some((mtype, what))
+}
+
 /// Convert a Concentratord UplinkFrame to a BasicStation JSON message string.
 pub fn frame_to_json(
     frame: &gw::UplinkFrame,
@@ -265,6 +282,19 @@ mod tests {
         };
         let upinfo = build_upinfo(&rx_info, 0x1234).unwrap();
         assert_eq!(upinfo.gpstime, 1_400_000_000_123_456);
+    }
+
+    #[test]
+    fn only_uplinks_are_forwarded() {
+        // MHDR with each MType in bits 7..5.
+        let kind = |mtype: u8| not_forwarded(&[mtype << 5, 0, 0, 0]).map(|(m, _)| m);
+        for forwarded in [0b000, 0b010, 0b100, 0b111] {
+            assert_eq!(kind(forwarded), None, "MType {} goes to the LNS", forwarded);
+        }
+        for dropped in [0b001, 0b011, 0b101, 0b110] {
+            assert_eq!(kind(dropped), Some(dropped), "MType {} is dropped", dropped);
+        }
+        assert_eq!(not_forwarded(&[]), None, "an empty frame is left to fail as an error");
     }
 
     #[test]

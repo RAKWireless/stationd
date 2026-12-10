@@ -617,10 +617,6 @@ async fn handle_event_msg(
                 return Ok(());
             }
 
-            info!(
-                "Received uplink frame, uplink_id: {}",
-                v.rx_info.as_ref().map(|v| v.uplink_id).unwrap_or_default(),
-            );
             crate::lns::send_uplink(&v).await?;
         }
         Some(gw::event::Event::GatewayStats(v)) => {
