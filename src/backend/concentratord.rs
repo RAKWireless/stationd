@@ -94,6 +94,98 @@ impl RestartHold {
     }
 }
 
+/// The version stationd gives a channel plan: a CRC of the plan, so the same plan always
+/// gets the same one. Concentratord keeps it and reports it in every stats message, which
+/// is how stationd can tell that the plan it runs is stationd's.
+fn plan_version(plan: &gw::GatewayConfiguration) -> String {
+    let unversioned = gw::GatewayConfiguration {
+        version: String::new(),
+        ..plan.clone()
+    };
+    format!("stationd-{:08x}", crc32fast::hash(&unversioned.encode_to_vec()))
+}
+
+/// The plan version a stats message reports. Concentratord puts it in the metadata as
+/// `config_version`; the message's own field is checked too, for a backend that uses it.
+/// `None` when neither carries one, as with a backend that doesn't report versions.
+fn stats_config_version(stats: &gw::GatewayStats) -> Option<&str> {
+    match stats.metadata.get("config_version") {
+        Some(v) => Some(v),
+        None => (!stats.config_version.is_empty()).then_some(stats.config_version.as_str()),
+    }
+}
+
+/// What a stats message says about the plan stationd applied.
+#[derive(Debug, PartialEq, Eq)]
+enum PlanReport {
+    /// Concentratord runs it: logged once per plan.
+    Running,
+    /// Concentratord runs another plan, `expected` being stationd's.
+    Other { expected: String },
+    /// It still runs the same other plan after stationd applied its own again: reapplying
+    /// once more wouldn't help, and each attempt restarts the radio.
+    StillOther { expected: String },
+}
+
+/// Checks the plan Concentratord reports against the one it acknowledged. Concentratord
+/// restarts to apply a plan and keeps it across those restarts, but a restart of any other
+/// kind (a crash, a service restart) brings it back on the plan in its own configuration.
+/// Straight on Concentratord stationd sees every restart and reconnects; behind ChirpStack
+/// Gateway Mesh it sees none, since the event socket is the mesh's, so only the version in
+/// Concentratord's stats shows that the plan is gone.
+#[derive(Default)]
+struct PlanCheck {
+    state: Mutex<PlanState>,
+}
+
+#[derive(Default)]
+struct PlanState {
+    /// The plan stationd last applied, and when Concentratord acknowledged it; `None`
+    /// before the first plan, after a failed one, and once a mismatch is reported.
+    applied: Option<(String, Instant)>,
+    running_reported: bool,
+    /// What Concentratord ran instead, the last time that made stationd apply its plan again.
+    last_other: Option<String>,
+}
+
+impl PlanCheck {
+    fn state(&self) -> MutexGuard<'_, PlanState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Concentratord acknowledged `version` at `now`; `None` when the plan failed.
+    fn applied(&self, version: Option<String>, now: Instant) {
+        let mut st = self.state();
+        st.applied = version.map(|v| (v, now));
+        st.running_reported = false;
+    }
+
+    /// Takes the version a stats message reports at `now`. Stats sent before the restart
+    /// that applies the plan still carry the plan before it, so for the restart window
+    /// after the acknowledgement they don't count.
+    fn report(&self, running: &str, now: Instant) -> Option<PlanReport> {
+        let mut st = self.state();
+        let (expected, at) = st.applied.clone()?;
+        if now.saturating_duration_since(at) < crate::lns::session::EXPECTED_RESTART_WINDOW {
+            return None;
+        }
+        if running == expected {
+            st.last_other = None;
+            if st.running_reported {
+                return None;
+            }
+            st.running_reported = true;
+            return Some(PlanReport::Running);
+        }
+        st.applied = None;
+        if st.last_other.as_deref() == Some(running) {
+            return Some(PlanReport::StillOther { expected });
+        }
+        st.last_other = Some(running.to_string());
+        Some(PlanReport::Other { expected })
+    }
+}
+
 /// The REQ socket of the command API. Every call blocks, so callers run them on the
 /// blocking pool.
 struct CommandSocket {
@@ -254,6 +346,7 @@ pub struct Backend {
     gateway_id: String,
     cmd: Arc<CommandSocket>,
     hold: Arc<RestartHold>,
+    plan: Arc<PlanCheck>,
 }
 
 impl Backend {
@@ -278,14 +371,17 @@ impl Backend {
         let forward_crc_missing = conf.backend.filters.forward_crc_missing;
 
         let sockets = Arc::new(Mutex::new(sockets));
+        let plan = Arc::new(PlanCheck::default());
 
         tokio::spawn({
             let sockets = sockets.clone();
             let hold = hold.clone();
+            let plan = plan.clone();
             async move {
                 event_loop(
                     sockets,
                     hold,
+                    plan,
                     forward_crc_ok,
                     forward_crc_invalid,
                     forward_crc_missing,
@@ -299,6 +395,7 @@ impl Backend {
             gateway_id,
             cmd,
             hold,
+            plan,
         })
     }
 
@@ -405,9 +502,11 @@ impl BackendTrait for Backend {
         Ok(tx_ack)
     }
 
-    async fn send_configuration_command(&self, pl: gw::GatewayConfiguration) -> Result<()> {
+    async fn send_configuration_command(&self, mut pl: gw::GatewayConfiguration) -> Result<()> {
         self.wait_for_hold().await;
-        info!("Sending configuration command");
+        pl.version = plan_version(&pl);
+        let version = pl.version.clone();
+        info!("Sending configuration command, version: {}", version);
 
         // Concentratord answers, then restarts to apply the configuration. Mark that
         // restart as expected before sending: it must also cover a reply that times out
@@ -432,10 +531,12 @@ impl BackendTrait for Backend {
         self.hold.begin(Instant::now(), HOLD_AFTER_PLAN);
         match result {
             Ok(_) => {
+                self.plan.applied(Some(version), Instant::now());
                 info!("Concentratord reconfigured successfully");
                 Ok(())
             }
             Err(e) => {
+                self.plan.applied(None, Instant::now());
                 error!("Failed to reconfigure concentratord: {:#}", e);
                 Err(e)
             }
@@ -513,6 +614,7 @@ impl EventSocketWatch {
 async fn event_loop(
     sockets: Arc<Mutex<EventSockets>>,
     hold: Arc<RestartHold>,
+    plan: Arc<PlanCheck>,
     forward_crc_ok: bool,
     forward_crc_invalid: bool,
     forward_crc_missing: bool,
@@ -578,6 +680,7 @@ async fn event_loop(
             Ok(Polled::Event(v)) => {
                 if let Err(err) = handle_event_msg(
                     *v,
+                    &plan,
                     forward_crc_ok,
                     forward_crc_invalid,
                     forward_crc_missing,
@@ -597,8 +700,32 @@ async fn event_loop(
     }
 }
 
+/// Acts on what a stats message says about stationd's plan.
+fn check_plan(plan: &PlanCheck, running: &str, now: Instant) {
+    match plan.report(running, now) {
+        None => {}
+        Some(PlanReport::Running) => {
+            info!("Concentratord runs the channel plan stationd applied, version: {}", running);
+        }
+        Some(PlanReport::Other { expected }) => {
+            warn!(
+                "Concentratord runs channel plan version {:?}, not {}, the one stationd applied: it may have restarted on its own; reconnecting to the LNS to apply the plan again",
+                running, expected
+            );
+            crate::lns::request_reconnect("Concentratord runs another channel plan");
+        }
+        Some(PlanReport::StillOther { expected }) => {
+            error!(
+                "Concentratord still runs channel plan version {:?}, not {}, after stationd applied its plan again; not reapplying it until the next plan. Does another client configure this Concentratord?",
+                running, expected
+            );
+        }
+    }
+}
+
 async fn handle_event_msg(
     event: gw::Event,
+    plan: &PlanCheck,
     forward_crc_ok: bool,
     forward_crc_invalid: bool,
     forward_crc_missing: bool,
@@ -625,6 +752,9 @@ async fn handle_event_msg(
             trace!("Received gateway stats (not forwarded in BasicStation protocol)");
             if v.location.as_ref().is_some_and(crate::lns::is_gps_location) {
                 crate::lns::note_backend_gps("location");
+            }
+            if let Some(running) = stats_config_version(&v) {
+                check_plan(plan, running, Instant::now());
             }
         }
         Some(gw::event::Event::Mesh(_v)) => {
@@ -694,6 +824,7 @@ mod tests {
             gateway_id: "0016c001f156d7e5".into(),
             cmd: Arc::new(CommandSocket::connect(ctx, &endpoint).unwrap()),
             hold: Arc::new(RestartHold::starting(Duration::ZERO, Instant::now())),
+            plan: Arc::new(PlanCheck::default()),
         };
         let frame = gw::DownlinkFrame {
             downlink_id: 41,
@@ -753,6 +884,90 @@ mod tests {
             COMMAND_ATTEMPTS + 1,
             "one unanswered round, then the read that was answered"
         );
+    }
+
+    fn channel(frequency: u32) -> gw::ChannelConfiguration {
+        gw::ChannelConfiguration {
+            frequency,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn plan_version_follows_the_plan() {
+        let plan = |freqs: &[u32]| gw::GatewayConfiguration {
+            channels: freqs.iter().copied().map(channel).collect(),
+            ..Default::default()
+        };
+        let a = plan_version(&plan(&[868_100_000, 868_300_000]));
+        assert!(a.starts_with("stationd-") && a.len() == "stationd-".len() + 8, "{}", a);
+        assert_eq!(a, plan_version(&plan(&[868_100_000, 868_300_000])), "same plan, same version");
+        assert_ne!(a, plan_version(&plan(&[868_100_000, 868_500_000])));
+        let versioned = gw::GatewayConfiguration {
+            version: a.clone(),
+            ..plan(&[868_100_000, 868_300_000])
+        };
+        assert_eq!(plan_version(&versioned), a, "a version already set doesn't change it");
+    }
+
+    #[test]
+    fn stats_version_from_metadata_or_field() {
+        let mut stats = gw::GatewayStats::default();
+        assert_eq!(stats_config_version(&stats), None, "a backend that reports none");
+        stats.config_version = "v-field".into();
+        assert_eq!(stats_config_version(&stats), Some("v-field"));
+        stats.metadata.insert("config_version".into(), String::new());
+        assert_eq!(
+            stats_config_version(&stats),
+            Some(""),
+            "Concentratord's metadata wins, empty after it restarted on its own plan"
+        );
+    }
+
+    #[test]
+    fn plan_check_reports_once_and_reapplies_once() {
+        let t0 = Instant::now();
+        let window = crate::lns::session::EXPECTED_RESTART_WINDOW;
+        let check = PlanCheck::default();
+        assert_eq!(check.report("", t0), None, "no plan applied yet");
+
+        check.applied(Some("stationd-a".into()), t0);
+        assert_eq!(check.report("", t0 + SECOND), None, "stats from before the restart");
+        assert_eq!(check.report("stationd-a", t0 + window), Some(PlanReport::Running));
+        assert_eq!(check.report("stationd-a", t0 + 2 * window), None, "logged once");
+
+        // Concentratord came back on its own plan: reapply once.
+        assert_eq!(
+            check.report("", t0 + 3 * window),
+            Some(PlanReport::Other {
+                expected: "stationd-a".into()
+            })
+        );
+        assert_eq!(check.report("", t0 + 3 * window), None, "reported once");
+
+        // Applied again, and still the other plan: no second reapply.
+        let t1 = t0 + 4 * window;
+        check.applied(Some("stationd-a".into()), t1);
+        assert_eq!(
+            check.report("", t1 + window),
+            Some(PlanReport::StillOther {
+                expected: "stationd-a".into()
+            })
+        );
+
+        // Once it runs stationd's plan again, the next loss reapplies again.
+        let t2 = t1 + 2 * window;
+        check.applied(Some("stationd-a".into()), t2);
+        assert_eq!(check.report("stationd-a", t2 + window), Some(PlanReport::Running));
+        assert_eq!(
+            check.report("", t2 + 2 * window),
+            Some(PlanReport::Other {
+                expected: "stationd-a".into()
+            })
+        );
+
+        check.applied(None, t2 + 3 * window);
+        assert_eq!(check.report("", t2 + 5 * window), None, "a failed plan has nothing to check");
     }
 
     const SECOND: Duration = Duration::from_secs(1);

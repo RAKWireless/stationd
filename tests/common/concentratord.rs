@@ -345,23 +345,36 @@ impl Handle {
         }));
     }
 
+    /// Stats carry the version of the configuration applied, in the metadata as
+    /// `config_version`, empty with none, as Concentratord's do.
     fn publish_stats_inner(&self, location: Option<chirpstack_api::common::Location>) {
-        let gateway_id = self.state().opts.gateway_id.clone();
+        let (gateway_id, config_version) = {
+            let s = self.state();
+            let version = s.last_configuration.as_ref().map(|c| c.version.clone());
+            (s.opts.gateway_id.clone(), version.unwrap_or_default())
+        };
         match &location {
             Some(l) => println!(
-                "gateway stats published, location {} {} {} (GPS)",
-                l.latitude, l.longitude, l.altitude
+                "gateway stats published, config_version {:?}, location {} {} {} (GPS)",
+                config_version, l.latitude, l.longitude, l.altitude
             ),
-            None => println!("gateway stats published"),
+            None => println!("gateway stats published, config_version {:?}", config_version),
         }
         let event = gw::Event {
             event: Some(gw::event::Event::GatewayStats(gw::GatewayStats {
                 gateway_id,
                 location,
+                metadata: HashMap::from([("config_version".to_string(), config_version)]),
                 ..Default::default()
             })),
         };
         let _ = self.control.send(Control::Publish(event.encode_to_vec()));
+    }
+
+    /// Drops the applied configuration with no restart the forwarder can see: Concentratord
+    /// behind Gateway Mesh after it restarted on its own and came back on its file plan.
+    pub fn forget_configuration(&self) {
+        self.state().last_configuration = None;
     }
 
     /// Restarts as a test asked; see `restart_by`.

@@ -163,6 +163,9 @@
 [[test]]
   name = "overheard_frames_udp"
   required-features = ["semtech_udp"]
+[[test]]
+  name = "plan_check"
+  required-features = ["concentratord"]
 
   # Debian packaging.
   [package.metadata.deb]

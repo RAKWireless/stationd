@@ -6,6 +6,7 @@ All notable changes to this project are documented here.
 
 ### Added
 - A restart hold (`backend.concentratord.restart_hold`, default 5 s): after each channel plan, and at start, stationd sends Concentratord nothing until it sees it back from the restart that applies the plan, or the hold runs out. A downlink in the hold is not sent and another plan waits. Behind ChirpStack Gateway Mesh the restart is not visible, so the full hold applies; there, a command sent during the restart leaves Gateway Mesh 4.1.3 and 4.1.4 passing no command until it is restarted.
+- Each channel plan carries a version (`stationd-` and a CRC of the plan), checked against the version Concentratord reports in its stats. A plan Concentratord has lost, such as after a restart behind ChirpStack Gateway Mesh that stationd can't see, is applied again by reconnecting to the LNS; if Concentratord still runs another plan after that, stationd logs an error and stops trying for that plan.
 
 ### Fixed
 - stationd started while Concentratord restarts, or before it runs, waits for it: it retries the gateway-ID read, logging each failure, every 1 s and then up to every 5 s. It used to exit and wait for the service manager to start it again.
