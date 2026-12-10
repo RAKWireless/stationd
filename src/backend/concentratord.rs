@@ -1,12 +1,12 @@
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use async_trait::async_trait;
 use chirpstack_api::{gw, prost::Message};
 use log::{debug, error, info, trace, warn};
 
-use super::{Backend as BackendTrait, ReplyTimeout};
+use super::{Backend as BackendTrait, NotSent, ReplyTimeout};
 use crate::config::Configuration;
 
 /// Reply timeout for `SendDownlinkFrame`. The command is never sent again: Concentratord
@@ -20,6 +20,79 @@ const COMMAND_REPLY_TIMEOUT: Duration = Duration::from_millis(100);
 const COMMAND_ATTEMPTS: u32 = 3;
 /// How long a send may block when Concentratord isn't there.
 const SEND_TIMEOUT_MS: i32 = 1000;
+/// The wait before the first retry of the gateway-id read at start, and the longest.
+const GATEWAY_ID_RETRY_FIRST: Duration = Duration::from_secs(1);
+const GATEWAY_ID_RETRY_MAX: Duration = Duration::from_secs(5);
+/// How often a held channel plan checks whether the hold is over.
+const HOLD_POLL: Duration = Duration::from_millis(100);
+
+/// Why the hold is in force, for the log.
+const HOLD_AT_START: &str =
+    "stationd has just started, and Concentratord may still be applying a plan sent before";
+const HOLD_AFTER_PLAN: &str = "Concentratord is restarting to apply the channel plan";
+
+/// Keeps commands away from Concentratord while it restarts to apply a channel plan.
+///
+/// Concentratord answers a plan, stops the radio about half a second later, and answers no
+/// command until it is back, 3.0 to 3.9 s after its answer on the boards measured. Sent
+/// straight to Concentratord, a command in that gap only times out. Through ChirpStack
+/// Gateway Mesh it does lasting harm: the mesh gives up on Concentratord's reply after
+/// 100 ms, and Gateway Mesh 4.1.3 and 4.1.4 then pass no command at all, plan or downlink,
+/// until the mesh is restarted. So after each plan stationd sends Concentratord nothing for
+/// a while: a downlink is refused here, and another plan waits.
+///
+/// The hold ends when the event socket shows Concentratord back, or when it runs out.
+/// Behind Gateway Mesh the event socket is the mesh's, which stays up while Concentratord
+/// restarts, so there it always runs out.
+///
+/// The hold is in force from start too, because a stationd that stopped just after sending
+/// a plan leaves Concentratord restarting. The gateway-id read at start can't tell: Gateway
+/// Mesh answers it itself.
+struct RestartHold {
+    length: Duration,
+    /// When the hold ends, and why it is in force.
+    until: Mutex<Option<(Instant, &'static str)>>,
+}
+
+impl RestartHold {
+    /// A hold of `length`, in force from `now`. A zero length never holds.
+    fn starting(length: Duration, now: Instant) -> RestartHold {
+        let hold = RestartHold {
+            length,
+            until: Mutex::new(None),
+        };
+        hold.begin(now, HOLD_AT_START);
+        hold
+    }
+
+    fn until(&self) -> MutexGuard<'_, Option<(Instant, &'static str)>> {
+        self.until.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Holds from `now`, for `why`.
+    fn begin(&self, now: Instant, why: &'static str) {
+        if !self.length.is_zero() {
+            *self.until() = Some((now + self.length, why));
+        }
+    }
+
+    /// Concentratord is back: ends the hold. True if one was in force at `now`.
+    fn end(&self, now: Instant) -> bool {
+        matches!(self.until().take(), Some((end, _)) if now < end)
+    }
+
+    /// What is left of the hold at `now`, and why it is in force; `None` once it is over.
+    fn remaining(&self, now: Instant) -> Option<(Duration, &'static str)> {
+        let mut until = self.until();
+        match *until {
+            Some((end, why)) if now < end => Some((end - now, why)),
+            _ => {
+                *until = None;
+                None
+            }
+        }
+    }
+}
 
 /// The REQ socket of the command API. Every call blocks, so callers run them on the
 /// blocking pool.
@@ -126,22 +199,79 @@ fn check_ack_matches(requested_id: u32, ack: &gw::DownlinkTxAck) -> Result<()> {
     ))
 }
 
+/// Reads the gateway ID. Blocking.
+fn read_gateway_id(cmd: &CommandSocket) -> Result<String> {
+    info!("Reading gateway id");
+    let req = gw::Command {
+        command: Some(gw::command::Command::GetGatewayId(
+            gw::GetGatewayIdRequest {},
+        )),
+    };
+    let resp = cmd
+        .request(
+            "GetGatewayId",
+            &req.encode_to_vec(),
+            COMMAND_REPLY_TIMEOUT,
+            COMMAND_ATTEMPTS,
+        )
+        .map_err(|e| e.context("Could not read gateway id"))?;
+    let resp = gw::GetGatewayIdResponse::decode(resp.as_slice())?;
+    if resp.gateway_id.len() != 16 {
+        return Err(anyhow!(
+            "Invalid Gateway ID length, gateway_id: {}",
+            resp.gateway_id
+        ));
+    }
+    info!("Received gateway id, gateway_id: {}", resp.gateway_id);
+    Ok(resp.gateway_id)
+}
+
+/// Reads the gateway ID, trying again until Concentratord answers. It answers no command
+/// while it restarts, which takes about 3 s, for example to apply a plan a stationd that
+/// has just stopped sent; and at boot it may not be running yet. Each failure is logged:
+/// exiting instead would leave the reason on stderr, which the OpenWrt service doesn't
+/// keep, and the radio deaf for another 5 s until the service manager starts stationd
+/// again. The wait doubles up to `GATEWAY_ID_RETRY_MAX`, to keep the log readable when
+/// Concentratord stays away.
+async fn wait_for_gateway_id(cmd: &Arc<CommandSocket>) -> String {
+    let mut wait = GATEWAY_ID_RETRY_FIRST;
+    loop {
+        let sock = cmd.clone();
+        let result = match tokio::task::spawn_blocking(move || read_gateway_id(&sock)).await {
+            Ok(r) => r,
+            Err(e) => Err(e.into()),
+        };
+        match result {
+            Ok(gateway_id) => return gateway_id,
+            Err(e) => warn!("{:#}; trying again in {:?}", e, wait),
+        }
+        tokio::time::sleep(wait).await;
+        wait = (wait * 2).min(GATEWAY_ID_RETRY_MAX);
+    }
+}
+
 pub struct Backend {
     gateway_id: String,
     cmd: Arc<CommandSocket>,
+    hold: Arc<RestartHold>,
 }
 
 impl Backend {
     pub async fn setup(conf: &Configuration) -> Result<Self> {
         info!("Setting up ChirpStack Concentratord backend");
+        let hold = Arc::new(RestartHold::starting(
+            conf.backend.concentratord.restart_hold,
+            Instant::now(),
+        ));
 
         let event_url = conf.backend.concentratord.event_url.clone();
         let command_url = conf.backend.concentratord.command_url.clone();
         // Every ZMQ call blocks, so the sockets are set up on the blocking pool.
-        let (sockets, cmd, gateway_id) = tokio::task::spawn_blocking(move || {
+        let (sockets, cmd) = tokio::task::spawn_blocking(move || {
             Self::connect(&event_url, &command_url)
         })
         .await??;
+        let cmd = Arc::new(cmd);
 
         let forward_crc_ok = conf.backend.filters.forward_crc_ok;
         let forward_crc_invalid = conf.backend.filters.forward_crc_invalid;
@@ -151,9 +281,11 @@ impl Backend {
 
         tokio::spawn({
             let sockets = sockets.clone();
+            let hold = hold.clone();
             async move {
                 event_loop(
                     sockets,
+                    hold,
                     forward_crc_ok,
                     forward_crc_invalid,
                     forward_crc_missing,
@@ -162,14 +294,16 @@ impl Backend {
             }
         });
 
+        let gateway_id = wait_for_gateway_id(&cmd).await;
         Ok(Backend {
             gateway_id,
-            cmd: Arc::new(cmd),
+            cmd,
+            hold,
         })
     }
 
-    /// Connects the event and command sockets and reads the gateway ID. Blocking.
-    fn connect(event_url: &str, command_url: &str) -> Result<(EventSockets, CommandSocket, String)> {
+    /// Connects the event and command sockets. Blocking.
+    fn connect(event_url: &str, command_url: &str) -> Result<(EventSockets, CommandSocket)> {
         let zmq_ctx = zmq::Context::new();
 
         info!("Connecting to Concentratord event API, event_url: {}", event_url);
@@ -190,36 +324,12 @@ impl Backend {
         info!("Connecting to Concentratord command API, command_url: {}", command_url);
         let cmd = CommandSocket::connect(zmq_ctx, command_url)?;
 
-        info!("Reading gateway id");
-        let req = gw::Command {
-            command: Some(gw::command::Command::GetGatewayId(
-                gw::GetGatewayIdRequest {},
-            )),
-        };
-        let resp = cmd
-            .request(
-                "GetGatewayId",
-                &req.encode_to_vec(),
-                COMMAND_REPLY_TIMEOUT,
-                COMMAND_ATTEMPTS,
-            )
-            .map_err(|e| e.context("Could not read gateway id"))?;
-        let resp = gw::GetGatewayIdResponse::decode(resp.as_slice())?;
-        if resp.gateway_id.len() != 16 {
-            return Err(anyhow!(
-                "Invalid Gateway ID length, gateway_id: {}",
-                resp.gateway_id
-            ));
-        }
-        info!("Received gateway id, gateway_id: {}", resp.gateway_id);
-
         Ok((
             EventSockets {
                 event: event_sock,
                 monitor,
             },
             cmd,
-            resp.gateway_id,
         ))
     }
 
@@ -235,6 +345,22 @@ impl Backend {
         let req = cmd.encode_to_vec();
         tokio::task::spawn_blocking(move || sock.request(command, &req, timeout, attempts)).await?
     }
+
+    /// Waits until the restart hold is over.
+    async fn wait_for_hold(&self) {
+        let mut logged = false;
+        while let Some((left, why)) = self.hold.remaining(Instant::now()) {
+            if !logged {
+                info!(
+                    "Holding the channel plan for up to {:.1}s: {}",
+                    left.as_secs_f64(),
+                    why
+                );
+                logged = true;
+            }
+            tokio::time::sleep(left.min(HOLD_POLL)).await;
+        }
+    }
 }
 
 #[async_trait]
@@ -244,6 +370,14 @@ impl BackendTrait for Backend {
     }
 
     async fn send_downlink_frame(&self, pl: gw::DownlinkFrame) -> Result<gw::DownlinkTxAck> {
+        // Refused rather than held: a downlink's window is long gone by the time the hold
+        // ends, and the radio is off while Concentratord restarts.
+        if let Some((left, why)) = self.hold.remaining(Instant::now()) {
+            return Err(NotSent {
+                reason: format!("{} (hold ends within {:.1}s)", why, left.as_secs_f64()),
+            }
+            .into());
+        }
         info!("Sending downlink frame, downlink_id: {}", pl.downlink_id);
         let downlink_id = pl.downlink_id;
 
@@ -272,6 +406,7 @@ impl BackendTrait for Backend {
     }
 
     async fn send_configuration_command(&self, pl: gw::GatewayConfiguration) -> Result<()> {
+        self.wait_for_hold().await;
         info!("Sending configuration command");
 
         // Concentratord answers, then restarts to apply the configuration. Mark that
@@ -282,15 +417,20 @@ impl BackendTrait for Backend {
         let cmd = gw::Command {
             command: Some(gw::command::Command::SetGatewayConfiguration(pl)),
         };
-        match self
+        let result = self
             .request(
                 "SetGatewayConfiguration",
                 cmd,
                 COMMAND_REPLY_TIMEOUT,
                 COMMAND_ATTEMPTS,
             )
-            .await
-        {
+            .await;
+        // Held whatever the answer: an attempt whose reply never came may still have been
+        // applied, and then Concentratord is restarting too. Begun once the answer is in:
+        // Concentratord answers before it restarts, so the restart that ends the hold
+        // comes after.
+        self.hold.begin(Instant::now(), HOLD_AFTER_PLAN);
+        match result {
             Ok(_) => {
                 info!("Concentratord reconfigured successfully");
                 Ok(())
@@ -372,6 +512,7 @@ impl EventSocketWatch {
 
 async fn event_loop(
     sockets: Arc<Mutex<EventSockets>>,
+    hold: Arc<RestartHold>,
     forward_crc_ok: bool,
     forward_crc_invalid: bool,
     forward_crc_missing: bool,
@@ -419,6 +560,18 @@ async fn event_loop(
         match polled {
             Ok(Polled::Monitor(code)) => {
                 if watch.on_event(code) {
+                    // Concentratord binds its command socket right after its event socket,
+                    // and this socket only notices at its next reconnect attempt, 120 to
+                    // 210 ms later on the bench: commands are taken again by then.
+                    if hold.end(Instant::now()) {
+                        debug!("Concentratord is back; the restart hold is over");
+                        // The restart the hold was waiting for, so an expected one. After a
+                        // plan, the session expects it already. At start it is the restart
+                        // for a plan sent before this stationd started: nothing has been
+                        // forwarded yet, so the LNS connection, which may have just opened,
+                        // needn't be reopened.
+                        crate::lns::session::expect_backend_restart();
+                    }
                     crate::lns::session::backend_restarted();
                 }
             }
@@ -544,6 +697,7 @@ mod tests {
         let backend = Backend {
             gateway_id: "0016c001f156d7e5".into(),
             cmd: Arc::new(CommandSocket::connect(ctx, &endpoint).unwrap()),
+            hold: Arc::new(RestartHold::starting(Duration::ZERO, Instant::now())),
         };
         let frame = gw::DownlinkFrame {
             downlink_id: 41,
@@ -552,5 +706,88 @@ mod tests {
         };
         let e = backend.send_downlink_frame(frame).await.unwrap_err().to_string();
         assert!(e.contains("42 instead of 41"), "{}", e);
+    }
+
+    /// A command API peer that leaves the first `ignored` requests unanswered, as
+    /// Concentratord does while it restarts, then answers each with the gateway ID. Returns
+    /// its endpoint and the count of requests it got.
+    fn late_gateway_id_peer(
+        ctx: &zmq::Context,
+        ignored: u32,
+    ) -> (String, Arc<std::sync::atomic::AtomicU32>) {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let router = ctx.socket(zmq::ROUTER).unwrap();
+        router.set_linger(0).unwrap();
+        router.bind("tcp://127.0.0.1:*").unwrap();
+        let endpoint = router.get_last_endpoint().unwrap().unwrap();
+        let seen = Arc::new(AtomicU32::new(0));
+        let counter = seen.clone();
+        std::thread::spawn(move || {
+            while let Ok(parts) = router.recv_multipart(0) {
+                let [identity, empty, _body] = parts.as_slice() else {
+                    continue;
+                };
+                if counter.fetch_add(1, Ordering::SeqCst) < ignored {
+                    continue;
+                }
+                let reply = gw::GetGatewayIdResponse {
+                    gateway_id: "0016c001f156d7e5".into(),
+                }
+                .encode_to_vec();
+                let _ = router.send_multipart([identity.as_slice(), empty, &reply], 0);
+            }
+        });
+        (endpoint, seen)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn setup_waits_for_the_gateway_id() {
+        let ctx = zmq::Context::new();
+        let (command_url, seen) = late_gateway_id_peer(&ctx, COMMAND_ATTEMPTS);
+        let events = ctx.socket(zmq::PUB).unwrap();
+        events.bind("tcp://127.0.0.1:*").unwrap();
+        let mut conf = Configuration::default();
+        conf.backend.concentratord.event_url = events.get_last_endpoint().unwrap().unwrap();
+        conf.backend.concentratord.command_url = command_url;
+
+        let backend = Backend::setup(&conf).await.expect("waits instead of failing");
+        assert_eq!(backend.get_gateway_id().await.unwrap(), "0016c001f156d7e5");
+        assert_eq!(
+            seen.load(std::sync::atomic::Ordering::SeqCst),
+            COMMAND_ATTEMPTS + 1,
+            "one unanswered round, then the read that was answered"
+        );
+    }
+
+    const SECOND: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn hold_is_in_force_from_start_and_runs_out() {
+        let t0 = Instant::now();
+        let hold = RestartHold::starting(5 * SECOND, t0);
+        assert_eq!(hold.remaining(t0), Some((5 * SECOND, HOLD_AT_START)));
+        assert_eq!(hold.remaining(t0 + 4 * SECOND), Some((SECOND, HOLD_AT_START)));
+        assert_eq!(hold.remaining(t0 + 5 * SECOND), None);
+        assert!(!hold.end(t0 + 6 * SECOND), "nothing left to end");
+    }
+
+    #[test]
+    fn hold_after_a_plan_ends_when_concentratord_is_back() {
+        let t0 = Instant::now();
+        let hold = RestartHold::starting(5 * SECOND, t0);
+        hold.begin(t0 + 6 * SECOND, HOLD_AFTER_PLAN);
+        assert_eq!(hold.remaining(t0 + 7 * SECOND), Some((4 * SECOND, HOLD_AFTER_PLAN)));
+        assert!(hold.end(t0 + 9 * SECOND));
+        assert_eq!(hold.remaining(t0 + 9 * SECOND), None);
+        assert!(!hold.end(t0 + 9 * SECOND), "ended once");
+    }
+
+    #[test]
+    fn zero_hold_never_holds() {
+        let t0 = Instant::now();
+        let hold = RestartHold::starting(Duration::ZERO, t0);
+        assert_eq!(hold.remaining(t0), None);
+        hold.begin(t0, HOLD_AFTER_PLAN);
+        assert_eq!(hold.remaining(t0), None);
     }
 }

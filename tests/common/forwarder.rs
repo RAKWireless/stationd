@@ -58,6 +58,10 @@ pub struct Setup {
     pub router_config: fn() -> Value,
     /// The fake Concentratord stamps uplinks with GPS time from the system clock.
     pub gps_time: bool,
+    /// The fake Concentratord restarts once the forwarder's backend is up and subscribed,
+    /// before its LNS client starts: a restart that began before the forwarder did, as
+    /// when stationd is restarted just after it sent a plan.
+    pub restart_at_start: bool,
 }
 
 impl Setup {
@@ -76,6 +80,7 @@ impl Setup {
             tx_ack: udp_forwarder::TxAckPolicy::default(),
             router_config: msgs::eu868_router_config,
             gps_time: false,
+            restart_at_start: false,
         }
     }
 
@@ -138,6 +143,11 @@ impl Setup {
 
     pub fn gps_time(mut self, on: bool) -> Setup {
         self.gps_time = on;
+        self
+    }
+
+    pub fn restart_at_start(mut self, on: bool) -> Setup {
+        self.restart_at_start = on;
         self
     }
 }
@@ -353,8 +363,16 @@ async fn boot(setup: &Setup, tmp: &std::path::Path, logs: &'static logs::Capture
             conf.backend.enabled = BackendType::Concentratord;
             conf.backend.concentratord.event_url = handle.event_endpoint();
             conf.backend.concentratord.command_url = handle.command_endpoint();
+            // The fake takes commands at once after a plan, and most binaries have it not
+            // restart at all, so a hold would only refuse their downlinks. Binaries that
+            // test the hold set one in their tweak.
+            conf.backend.concentratord.restart_hold = Duration::ZERO;
             (setup.tweak)(&mut conf);
             stationd::backend::setup(&conf).await?;
+            if setup.restart_at_start {
+                tokio::task::block_in_place(|| handle.wait_subscriber(STEP_TIMEOUT))?;
+                handle.restart();
+            }
             Fakes {
                 concentratord: Some(handle),
                 udp: None,

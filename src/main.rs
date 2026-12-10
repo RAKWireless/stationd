@@ -3,7 +3,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use log::info;
+use log::{error, info};
 use signal_hook::{consts::SIGINT, consts::SIGTERM, iterator::Signals};
 use tokio::time::sleep;
 
@@ -54,13 +54,25 @@ async fn main() {
         env!("CARGO_PKG_HOMEPAGE"),
     );
 
-    metadata::setup(&config).expect("Setup metadata error");
-    backend::setup(&config).await.expect("Setup backend error");
-    lns::setup(&config).await.expect("Setup LNS client error");
+    metadata::setup(&config).unwrap_or_else(|e| fatal("Setup metadata error", e));
+    backend::setup(&config)
+        .await
+        .unwrap_or_else(|e| fatal("Setup backend error", e));
+    lns::setup(&config)
+        .await
+        .unwrap_or_else(|e| fatal("Setup LNS client error", e));
     cups::setup(&config)
         .await
-        .expect("Setup CUPS client error");
+        .unwrap_or_else(|e| fatal("Setup CUPS client error", e));
 
     let mut signals = Signals::new([SIGINT, SIGTERM]).unwrap();
     signals.forever().next();
+}
+
+/// Logs a setup error and exits. A panic would print it on stderr only, which the OpenWrt
+/// service doesn't keep, so the log would show stationd stop with no reason given.
+fn fatal(what: &str, e: anyhow::Error) -> ! {
+    error!("{}: {:#}", what, e);
+    log::logger().flush();
+    process::exit(1);
 }

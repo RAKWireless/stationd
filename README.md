@@ -198,6 +198,7 @@ stationd -c /etc/stationd/stationd.toml
     event_url = "ipc:///tmp/concentratord_event"
     command_url = "ipc:///tmp/concentratord_command"
     # context_caching = false  # Set to true when using chirpstack-gateway-mesh
+    # restart_hold = "5s"      # Send Concentratord nothing this long after a plan
 
 [lns]
   server = "wss://lns.example.com:8887"

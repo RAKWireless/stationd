@@ -68,6 +68,17 @@ pub fn render(config: &Configuration) -> Result<String> {
     # Enable this when using chirpstack-gateway-mesh as backend.
     context_caching={{ backend.concentratord.context_caching }}
 
+    # Restart hold.
+    #
+    # Concentratord restarts to apply each channel plan and answers no command
+    # until it is back, about 3 s later. Until stationd sees it back, or for
+    # this long, it sends Concentratord nothing: a downlink is not sent and
+    # another plan waits. The hold also applies from start. Behind
+    # chirpstack-gateway-mesh the restart can't be seen, so the full hold
+    # applies; a command sent there during the restart can leave the mesh
+    # passing no command until it is restarted. 0s turns the hold off.
+    restart_hold="{{ backend.concentratord.restart_hold }}"
+
   # Semtech UDP Packet Forwarder backend configuration.
   [backend.semtech_udp]
 

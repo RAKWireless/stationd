@@ -58,7 +58,7 @@ change.
 | `src/lns/router_config.rs` | Applies `router_config` (channel plan, DR table) from LNS |
 | `src/lns/discovery.rs` | Router discovery (`GET /router-info`), EUI-64 → ID6 |
 | `src/lns/session.rs` | Session tag, the extended counter, backend reset detection (in place or by reconnecting) |
-| `src/backend/concentratord.rs` | ZMQ event/command sockets; `SendDownlinkFrame` sent once (500 ms), other commands retried |
+| `src/backend/concentratord.rs` | ZMQ event/command sockets; `SendDownlinkFrame` sent once (500 ms), other commands retried; the restart hold after each plan and at start |
 | `src/backend/semtech_udp/mod.rs` | Semtech UDP packet forwarder backend; one token per `PULL_RESP` attempt, result from `TX_ACK` |
 | `src/cups/mod.rs` | CUPS update loop: reports the sets in use, validates and commits updates |
 | `src/tls.rs` | PEM/DER credential parsing and the rustls client config shared by LNS, discovery and CUPS |

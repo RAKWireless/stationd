@@ -151,6 +151,12 @@
 [[test]]
   name = "duty_cycle_timing"
   required-features = ["concentratord"]
+[[test]]
+  name = "restart_hold"
+  required-features = ["concentratord"]
+[[test]]
+  name = "restart_hold_at_start"
+  required-features = ["concentratord"]
 
   # Debian packaging.
   [package.metadata.deb]

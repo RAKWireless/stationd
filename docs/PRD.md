@@ -152,13 +152,14 @@ A rejected plan is logged as one error line naming the board, the radio or chann
 | ID | Requirement | Status |
 |---|---|---|
 | BE-C01 | Connect to Concentratord via ZMQ IPC (SUB for events, REQ for commands). | Done |
-| BE-C02 | Fetch gateway ID via `GetGatewayId` command at startup. | Done |
+| BE-C02 | Fetch gateway ID via `GetGatewayId` command at startup, retried until Concentratord answers (1 s, doubling to at most 5 s), with each failure logged. | Done |
 | BE-C03 | Receive uplink frames, apply CRC filter, forward to LNS. | Done |
 | BE-C04 | `SendDownlinkFrame` is sent once, with a 500 ms reply timeout and no resend; a timeout is reported as a failure that may have been queued. The ack's `downlink_id` must match the request's. ZMQ calls run on the blocking pool. | Done |
 | BE-C05 | Push channel configuration via `SetGatewayConfiguration` command. | Done |
 | BE-C06 | Replace the ZMQ command socket after a timeout or error, before any other command can use it. Commands that are safe to repeat (`GetGatewayId`, `SetGatewayConfiguration`) are tried up to 3 times, 100 ms each. | Done |
 | BE-C07 | Optionally cache the full `rx_info.context` blob on uplink (keyed by `xtime`) and restore it verbatim on the matching downlink; falls back to the 4-byte `count_us` encoding on a miss or when disabled. Enabled via `context_caching = true`. | Done |
 | BE-C08 | Detect Concentratord restarts from event-socket connection events (a disconnect, then a connect) and from counter jumps. The restart that applies stationd's own channel plan switches the session in place; any other restart reconnects to the LNS, which re-applies the plan. | Done |
+| BE-C09 | Send Concentratord no command while it restarts to apply a channel plan: from each plan, and from start, until the event socket shows it back or `restart_hold` (default 5 s) runs out. A downlink in the hold is refused as not sent; a plan waits. Behind ChirpStack Gateway Mesh the restart is not visible, so the full hold applies. | Done |
 
 ### 5.4 Backend: Semtech UDP Packet Forwarder
 
@@ -190,6 +191,7 @@ A rejected plan is logged as one error line naming the board, the radio or chann
 | CFG-04 | Config template generation via `configfile` subcommand. | Done |
 | CFG-05 | CRC filtering per-frame status (ok, invalid, missing). | Done |
 | CFG-06 | `context_caching` flag under `[backend.concentratord]` enables full-context preservation (default `false`). | Done |
+| CFG-07 | `restart_hold` under `[backend.concentratord]` sets the hold of BE-C09 (default `5s`, `0s` turns it off). | Done |
 
 ### 5.7 OpenWrt Integration
 

@@ -123,6 +123,10 @@ pub struct Concentratord {
     pub event_url: String,
     pub command_url: String,
     pub context_caching: bool,
+    /// How long stationd sends Concentratord nothing after a channel plan, and after start,
+    /// unless it sees Concentratord back sooner.
+    #[serde(with = "humantime_serde")]
+    pub restart_hold: Duration,
 }
 
 impl Default for Concentratord {
@@ -131,6 +135,9 @@ impl Default for Concentratord {
             event_url: "ipc:///tmp/concentratord_event".into(),
             command_url: "ipc:///tmp/concentratord_command".into(),
             context_caching: false,
+            // Concentratord 4.7.1 answered no command for 3.0 to 3.9 s after a plan on the
+            // SX1302 boards measured; this leaves a second to spare.
+            restart_hold: Duration::from_secs(5),
         }
     }
 }
