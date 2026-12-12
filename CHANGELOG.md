@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented here.
 
-## [Unreleased]
+## [0.5.1] — 2026-12-12
 
 ### Added
 - A restart hold (`backend.concentratord.restart_hold`, default 5 s): after each channel plan, and at start, stationd sends Concentratord nothing until it sees it back from the restart that applies the plan, or the hold runs out. A downlink in the hold is not sent and another plan waits. Behind ChirpStack Gateway Mesh the restart is not visible, so the full hold applies; there, a command sent during the restart leaves Gateway Mesh 4.1.3 and 4.1.4 passing no command until it is restarted.

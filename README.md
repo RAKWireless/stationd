@@ -73,7 +73,7 @@ All three package formats follow two rules when they find an old installation:
 **Debian / Ubuntu.** Install the new package with apt, which removes the old one:
 
 ```sh
-sudo apt install ./stationd_0.5.0-1_amd64.deb
+sudo apt install ./stationd_0.5.1-1_amd64.deb
 ```
 
 The old `/etc/rak-basicstation/rak-basicstation.toml` is copied into `/etc/stationd/stationd.toml` on this first install. Once you have checked the new service (`systemctl status stationd`), remove what is left of the old package with `sudo apt purge rak-basicstation`.
